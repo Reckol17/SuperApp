@@ -296,9 +296,11 @@ struct CinemaPlayerView: View {
     let onClose: () -> Void
 
     @StateObject private var vm = PlayerViewModel()
+    @ObservedObject private var orientationManager = OrientationManager.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var showControls = true
     @State private var hideTask: DispatchWorkItem?
+    @State private var loadedWatchKey: String?
 
     var body: some View {
         ZStack {
@@ -319,7 +321,11 @@ struct CinemaPlayerView: View {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle.fill").font(.largeTitle).foregroundColor(.red)
                     Text(err).foregroundColor(.white).multilineTextAlignment(.center).padding(.horizontal)
-                    Button("Kapat") { vm.stop(); onClose() }
+                    Button("Kapat") {
+                        vm.stop()
+                        OrientationManager.shared.lockPortrait()
+                        onClose()
+                    }
                         .buttonStyle(.borderedProminent).tint(.pink)
                 }
                 .padding()
@@ -331,6 +337,7 @@ struct CinemaPlayerView: View {
                     HStack(spacing: 12) {
                         Button {
                             vm.stop()
+                            OrientationManager.shared.lockPortrait()
                             onClose()
                         } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -428,8 +435,8 @@ struct CinemaPlayerView: View {
                         }
                     }
 
-                    // Bottom seek bar
-                    VStack(spacing: 4) {
+                    // Bottom seek bar + rotate button
+                    VStack(spacing: 6) {
                         Slider(
                             value: Binding(
                                 get: { vm.currentTime },
@@ -443,16 +450,34 @@ struct CinemaPlayerView: View {
                         )
                         .tint(.pink)
 
-                        HStack {
+                        HStack(spacing: 12) {
                             Text(formatDuration(vm.currentTime))
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.white.opacity(0.85))
                             Spacer()
                             Text(formatDuration(vm.duration))
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.white.opacity(0.85))
+                            Button {
+                                OrientationManager.shared.toggleLandscape()
+                                scheduleAutoHide()
+                            } label: {
+                                Image(systemName: orientationManager.isLandscape
+                                      ? "arrow.down.right.and.arrow.up.left"
+                                      : "rectangle.landscape.rotate")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .frame(width: 40, height: 34)
+                                    .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(orientationManager.isLandscape ? "Dikey Moda Dön" : "Yan İzle")
                         }
-                        .font(.caption.monospacedDigit())
-                        .foregroundColor(.white.opacity(0.85))
                     }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                    .padding(.top, 10)
+                    .padding(.bottom, 12)
                     .background(Color.black.opacity(0.65))
                 }
             }
@@ -460,7 +485,10 @@ struct CinemaPlayerView: View {
         .statusBarHidden(true)
         .onAppear {
             OrientationManager.shared.allowLandscape()
-            vm.load(stream: stream, meta: meta, hasNext: hasNextEpisode)
+            if loadedWatchKey != stream.watchKey {
+                loadedWatchKey = stream.watchKey
+                vm.load(stream: stream, meta: meta, hasNext: hasNextEpisode)
+            }
             scheduleAutoHide()
         }
         .onDisappear {

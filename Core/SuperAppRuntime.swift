@@ -46,28 +46,63 @@ enum SuperAppResourceCleaner {
 
 // MARK: - Orientation Manager
 
-final class OrientationManager {
+final class OrientationManager: ObservableObject {
     static let shared = OrientationManager()
 
     private(set) var orientationMask: UIInterfaceOrientationMask = .portrait
+    @Published private(set) var isLandscape: Bool = false
 
     private init() {}
 
     func lockPortrait() {
-        apply(mask: .portrait, preferredGeometry: .portrait)
+        apply(mask: .portrait, preferredGeometry: .portrait, landscapeState: false)
     }
 
     func allowLandscape() {
-        apply(mask: .allButUpsideDown, preferredGeometry: nil)
+        apply(mask: .allButUpsideDown, preferredGeometry: nil, landscapeState: currentInterfaceIsLandscape())
     }
 
-    private func apply(mask: UIInterfaceOrientationMask, preferredGeometry: UIInterfaceOrientationMask?) {
+    func lockLandscapeRight() {
+        apply(mask: .landscapeRight, preferredGeometry: .landscapeRight, landscapeState: true)
+    }
+
+    func toggleLandscape() {
+        if isLandscape || currentInterfaceIsLandscape() {
+            lockPortrait()
+        } else {
+            lockLandscapeRight()
+        }
+    }
+
+    private func currentInterfaceIsLandscape() -> Bool {
+        for scene in UIApplication.shared.connectedScenes {
+            if let windowScene = scene as? UIWindowScene {
+                return windowScene.interfaceOrientation.isLandscape
+            }
+        }
+        return false
+    }
+
+    private func notifyOrientationUpdate(from vc: UIViewController?) {
+        var current = vc
+        while let controller = current {
+            controller.setNeedsUpdateOfSupportedInterfaceOrientations()
+            current = controller.presentedViewController
+        }
+    }
+
+    private func apply(
+        mask: UIInterfaceOrientationMask,
+        preferredGeometry: UIInterfaceOrientationMask?,
+        landscapeState: Bool
+    ) {
         let work = {
             self.orientationMask = mask
+            self.isLandscape = landscapeState
             for scene in UIApplication.shared.connectedScenes {
                 guard let windowScene = scene as? UIWindowScene else { continue }
                 for window in windowScene.windows {
-                    window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    self.notifyOrientationUpdate(from: window.rootViewController)
                 }
                 if let geom = preferredGeometry {
                     let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: geom)
