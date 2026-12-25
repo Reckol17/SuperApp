@@ -8,7 +8,7 @@ on:
       runner:
         description: "macOS runner"
         required: false
-        default: "macos-14"
+        default: "macos-latest"
         type: choice
         options:
           - macos-14
@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   build-ipa:
-    runs-on: ${{ inputs.runner || 'macos-14' }}
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
