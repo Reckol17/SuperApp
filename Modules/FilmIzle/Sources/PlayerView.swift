@@ -1,0 +1,483 @@
+import SwiftUI
+import AVFoundation
+import UIKit
+
+final class PlayerContainerUIView: UIView {
+    override static var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+}
+
+struct VideoLayerView: UIViewRepresentable {
+    let player: AVPlayer
+    func makeUIView(context: Context) -> PlayerContainerUIView {
+        let v = PlayerContainerUIView()
+        v.backgroundColor = .black
+        v.playerLayer.videoGravity = .resizeAspect
+        v.playerLayer.player = player
+        return v
+    }
+    func updateUIView(_ uiView: PlayerContainerUIView, context: Context) {
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
+    }
+}
+
+final class PlayerViewModel: ObservableObject {
+    let player = AVPlayer()
+
+    @Published var isPlaying = false
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+    @Published var isBuffering = true
+    @Published var errorMessage: String?
+    @Published var audioOptions: [AVMediaSelectionOption] = []
+    @Published var selectedAudioIndex: Int = 0
+    @Published var subtitleOptions: [AVMediaSelectionOption] = []
+    @Published var selectedSubtitleIndex: Int = -1 // -1 = Off
+    @Published var showNextEpisodeButton = false
+
+    var isSeeking = false
+    private var timeObserver: Any?
+    private var statusObs: NSKeyValueObservation?
+    private var timeControlObs: NSKeyValueObservation?
+    private var stallObs: NSObjectProtocol?
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    private var currentWatchKey = ""
+    private var currentMeta: [String: Any]?
+    private var pendingResume = 0
+    private var isApplyingResume = false
+    private var lastSavedTick = 0
+    private var hasNextEpisode = false
+
+    deinit {
+        removeLifecycleObservers()
+    }
+
+    func load(stream: MovieStreamResult, meta: [String: Any]?, hasNext: Bool) {
+        stop()
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        try? AVAudioSession.sharedInstance().setActive(true)
+        UIApplication.shared.isIdleTimerDisabled = true
+
+        currentWatchKey = stream.watchKey
+        currentMeta = meta
+        let freshResume = WatchHistoryStore.shared.getResumeSeconds(key: stream.watchKey)
+        pendingResume = max(stream.resumeSeconds, freshResume)
+        isApplyingResume = pendingResume > 0
+        hasNextEpisode = hasNext
+        lastSavedTick = pendingResume
+        errorMessage = nil
+        isBuffering = true
+        showNextEpisodeButton = false
+
+        installLifecycleObservers()
+
+        let asset = AVURLAsset(url: stream.masterURL)
+        let item = AVPlayerItem(asset: asset)
+        item.preferredPeakBitRate = 0
+        item.preferredForwardBufferDuration = 30
+        player.automaticallyWaitsToMinimizeStalling = true
+        player.replaceCurrentItem(with: item)
+
+        statusObs = item.observe(\.status, options: [.new, .initial]) { [weak self] obs, _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                switch obs.status {
+                case .readyToPlay:
+                    self.isBuffering = false
+                    self.populateTracks(asset: asset, item: obs)
+                    let dur = CMTimeGetSeconds(obs.duration)
+                    if dur.isFinite && dur > 0 { self.duration = dur }
+                    if self.pendingResume > 0 {
+                        let sec = Double(self.pendingResume)
+                        self.pendingResume = 0
+                        self.currentTime = sec
+                        self.player.seek(
+                            to: CMTime(seconds: sec, preferredTimescale: 600),
+                            toleranceBefore: .zero,
+                            toleranceAfter: .zero
+                        ) { [weak self] _ in
+                            DispatchQueue.main.async {
+                                guard let self = self else { return }
+                                self.isApplyingResume = false
+                                self.lastSavedTick = Int(sec)
+                                self.player.play()
+                                self.isPlaying = true
+                            }
+                        }
+                    } else {
+                        self.isApplyingResume = false
+                    }
+                case .failed:
+                    self.isBuffering = false
+                    self.isApplyingResume = false
+                    self.errorMessage = obs.error?.localizedDescription ?? "Oynatma başlatılamadı."
+                default:
+                    break
+                }
+            }
+        }
+
+        timeControlObs = player.observe(\.timeControlStatus, options: [.new, .old]) { [weak self] p, change in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                let playingNow = (p.timeControlStatus == .playing)
+                self.isPlaying = playingNow
+                if change.oldValue == .playing && p.timeControlStatus == .paused {
+                    self.saveProgressNow(forceSync: true)
+                }
+            }
+        }
+
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] time in
+            guard let self = self, !self.isSeeking, !self.isApplyingResume, let item = self.player.currentItem else { return }
+            let cur = CMTimeGetSeconds(time)
+            let dur = CMTimeGetSeconds(item.duration)
+            self.isPlaying = self.player.rate > 0
+            if cur.isFinite { self.currentTime = max(0, cur) }
+            let durInt = (dur.isFinite && dur > 0) ? Int(dur) : 0
+            if dur.isFinite && dur > 0 {
+                self.duration = dur
+                if self.hasNextEpisode && (dur - cur) <= 45 {
+                    self.showNextEpisodeButton = true
+                }
+            }
+            if cur.isFinite {
+                let curInt = Int(cur)
+                if curInt >= 3 && abs(curInt - self.lastSavedTick) >= 5 && !self.currentWatchKey.isEmpty {
+                    self.lastSavedTick = curInt
+                    WatchHistoryStore.shared.saveProgress(key: self.currentWatchKey, position: curInt, duration: durInt, meta: self.currentMeta)
+                }
+            }
+        }
+
+        stallObs = NotificationCenter.default.addObserver(forName: .AVPlayerItemPlaybackStalled, object: item, queue: .main) { [weak self] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.player.play() }
+        }
+        if !isApplyingResume {
+            player.play()
+            isPlaying = true
+        }
+    }
+
+    private func installLifecycleObservers() {
+        removeLifecycleObservers()
+        let names: [Notification.Name] = [
+            UIApplication.willResignActiveNotification,
+            UIApplication.didEnterBackgroundNotification,
+            UIApplication.willTerminateNotification
+        ]
+        lifecycleObservers = names.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.saveProgressNow(forceSync: true)
+            }
+        }
+    }
+
+    private func removeLifecycleObservers() {
+        for obs in lifecycleObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        lifecycleObservers.removeAll()
+    }
+
+    func saveProgressNow(forceSync: Bool) {
+        guard !currentWatchKey.isEmpty, !isApplyingResume else { return }
+        let rawCur = CMTimeGetSeconds(player.currentTime())
+        let cur = (rawCur.isFinite && rawCur >= 0) ? rawCur : currentTime
+        let rawDur = player.currentItem.map { CMTimeGetSeconds($0.duration) } ?? duration
+        let durInt = (rawDur.isFinite && rawDur > 0) ? Int(rawDur) : (duration > 0 ? Int(duration) : 0)
+        let curInt = Int(cur)
+        guard curInt >= 3 else { return }
+        lastSavedTick = curInt
+        WatchHistoryStore.shared.saveProgress(key: currentWatchKey, position: curInt, duration: durInt, meta: currentMeta)
+        if forceSync {
+            WatchHistoryStore.shared.syncPushAsync(force: true)
+        }
+    }
+
+    private func populateTracks(asset: AVAsset, item: AVPlayerItem) {
+        if let audioGroup = asset.mediaSelectionGroup(forMediaCharacteristic: .audible), audioGroup.options.count > 1 {
+            audioOptions = audioGroup.options
+            var defIdx = 0
+            for (i, opt) in audioOptions.enumerated() {
+                if opt.displayName.lowercased().contains("türk") || opt.extendedLanguageTag?.lowercased().hasPrefix("tr") == true {
+                    defIdx = i; break
+                }
+            }
+            selectedAudioIndex = defIdx
+            item.select(audioOptions[defIdx], in: audioGroup)
+        } else {
+            audioOptions = []
+        }
+
+        if let subGroup = asset.mediaSelectionGroup(forMediaCharacteristic: .legible), !subGroup.options.isEmpty {
+            subtitleOptions = subGroup.options
+            selectedSubtitleIndex = -1
+            item.select(nil, in: subGroup)
+        } else {
+            subtitleOptions = []
+        }
+    }
+
+    func selectAudio(index: Int) {
+        guard index >= 0 && index < audioOptions.count,
+              let item = player.currentItem,
+              let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible) else { return }
+        selectedAudioIndex = index
+        item.select(audioOptions[index], in: group)
+    }
+
+    func selectSubtitle(index: Int) {
+        guard let item = player.currentItem,
+              let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) else { return }
+        selectedSubtitleIndex = index
+        if index < 0 || index >= subtitleOptions.count {
+            item.select(nil, in: group)
+        } else {
+            item.select(subtitleOptions[index], in: group)
+        }
+    }
+
+    func togglePlayPause() {
+        if player.rate > 0 {
+            player.pause()
+            isPlaying = false
+            UIApplication.shared.isIdleTimerDisabled = false
+            saveProgressNow(forceSync: true)
+        } else {
+            player.play()
+            isPlaying = true
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+    }
+
+    func seek(to seconds: Double) {
+        let clamped = max(0, min(seconds, duration > 0 ? duration : seconds))
+        currentTime = clamped
+        player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.saveProgressNow(forceSync: false)
+            }
+        }
+    }
+
+    func skip(by delta: Double) {
+        seek(to: currentTime + delta)
+    }
+
+    func stop() {
+        saveProgressNow(forceSync: true)
+        removeLifecycleObservers()
+        UIApplication.shared.isIdleTimerDisabled = false
+        statusObs?.invalidate(); statusObs = nil
+        timeControlObs?.invalidate(); timeControlObs = nil
+        if let obs = timeObserver { player.removeTimeObserver(obs); timeObserver = nil }
+        if let s = stallObs { NotificationCenter.default.removeObserver(s); stallObs = nil }
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        isPlaying = false
+        isApplyingResume = false
+        currentWatchKey = ""
+    }
+}
+
+struct CinemaPlayerView: View {
+    let stream: MovieStreamResult
+    let meta: [String: Any]?
+    let hasNextEpisode: Bool
+    let onNextEpisode: (() -> Void)?
+    let onClose: () -> Void
+
+    @StateObject private var vm = PlayerViewModel()
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var showControls = true
+    @State private var hideTask: DispatchWorkItem?
+
+    var body: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VideoLayerView(player: vm.player)
+                .ignoresSafeArea()
+                .onTapGesture { toggleControls() }
+
+            if vm.isBuffering && vm.errorMessage == nil {
+                ProgressView("Yükleniyor...")
+                    .tint(.white)
+                    .foregroundColor(.white)
+                    .padding(14)
+                    .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
+            }
+
+            if let err = vm.errorMessage {
+                VStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.largeTitle).foregroundColor(.red)
+                    Text(err).foregroundColor(.white).multilineTextAlignment(.center).padding(.horizontal)
+                    Button("Kapat") { vm.stop(); onClose() }
+                        .buttonStyle(.borderedProminent).tint(.pink)
+                }
+                .padding()
+            }
+
+            if showControls {
+                VStack {
+                    // Top bar
+                    HStack(spacing: 12) {
+                        Button {
+                            vm.stop()
+                            onClose()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.title2)
+                                .foregroundColor(.white)
+                        }
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(stream.title)
+                                .font(.subheadline.bold())
+                                .foregroundColor(.white)
+                                .lineLimit(1)
+                            Text("\(stream.resolutionLabel) • \(stream.sourceLabel)")
+                                .font(.caption2)
+                                .foregroundColor(.white.opacity(0.75))
+                        }
+                        Spacer()
+
+                        if !vm.audioOptions.isEmpty {
+                            Menu {
+                                ForEach(Array(vm.audioOptions.enumerated()), id: \.offset) { idx, opt in
+                                    Button {
+                                        vm.selectAudio(index: idx)
+                                    } label: {
+                                        Label(opt.displayName, systemImage: vm.selectedAudioIndex == idx ? "checkmark" : "")
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: "waveform")
+                                    .font(.title3)
+                                    .foregroundColor(.white)
+                                    .padding(6)
+                            }
+                        }
+
+                        if !vm.subtitleOptions.isEmpty {
+                            Menu {
+                                Button {
+                                    vm.selectSubtitle(index: -1)
+                                } label: {
+                                    Label("Kapalı", systemImage: vm.selectedSubtitleIndex == -1 ? "checkmark" : "")
+                                }
+                                ForEach(Array(vm.subtitleOptions.enumerated()), id: \.offset) { idx, opt in
+                                    Button {
+                                        vm.selectSubtitle(index: idx)
+                                    } label: {
+                                        Label(opt.displayName, systemImage: vm.selectedSubtitleIndex == idx ? "checkmark" : "")
+                                    }
+                                }
+                            } label: {
+                                Image(systemName: vm.selectedSubtitleIndex >= 0 ? "captions.bubble.fill" : "captions.bubble")
+                                    .font(.title3)
+                                    .foregroundColor(vm.selectedSubtitleIndex >= 0 ? .pink : .white)
+                                    .padding(6)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color.black.opacity(0.65))
+
+                    Spacer()
+
+                    // Center transport
+                    HStack(spacing: 42) {
+                        Button { vm.skip(by: -10); scheduleAutoHide() } label: {
+                            Image(systemName: "gobackward.10").font(.system(size: 32)).foregroundColor(.white)
+                        }
+                        Button { vm.togglePlayPause(); scheduleAutoHide() } label: {
+                            Image(systemName: vm.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                .font(.system(size: 56)).foregroundColor(.white)
+                        }
+                        Button { vm.skip(by: 10); scheduleAutoHide() } label: {
+                            Image(systemName: "goforward.10").font(.system(size: 32)).foregroundColor(.white)
+                        }
+                    }
+
+                    Spacer()
+
+                    // Next episode button
+                    if vm.showNextEpisodeButton, let onNext = onNextEpisode {
+                        HStack {
+                            Spacer()
+                            Button {
+                                vm.stop()
+                                onNext()
+                            } label: {
+                                Label("Sonraki Bölüm", systemImage: "forward.end.fill")
+                                    .font(.subheadline.bold())
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.pink)
+                            .padding(.trailing, 16)
+                        }
+                    }
+
+                    // Bottom seek bar
+                    VStack(spacing: 4) {
+                        Slider(
+                            value: Binding(
+                                get: { vm.currentTime },
+                                set: { vm.currentTime = $0 }
+                            ),
+                            in: 0...max(1, vm.duration),
+                            onEditingChanged: { editing in
+                                vm.isSeeking = editing
+                                if !editing { vm.seek(to: vm.currentTime); scheduleAutoHide() }
+                            }
+                        )
+                        .tint(.pink)
+
+                        HStack {
+                            Text(formatDuration(vm.currentTime))
+                            Spacer()
+                            Text(formatDuration(vm.duration))
+                        }
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.white.opacity(0.85))
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(Color.black.opacity(0.65))
+                }
+            }
+        }
+        .statusBarHidden(true)
+        .onAppear {
+            vm.load(stream: stream, meta: meta, hasNext: hasNextEpisode)
+            scheduleAutoHide()
+        }
+        .onDisappear { vm.stop() }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase != .active {
+                vm.saveProgressNow(forceSync: true)
+            }
+        }
+    }
+
+    private func toggleControls() {
+        withAnimation(.easeInOut(duration: 0.2)) { showControls.toggle() }
+        if showControls { scheduleAutoHide() }
+    }
+
+    private func scheduleAutoHide() {
+        hideTask?.cancel()
+        let task = DispatchWorkItem {
+            if vm.isPlaying {
+                withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
+            }
+        }
+        hideTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: task)
+    }
+}

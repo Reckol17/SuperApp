@@ -1,0 +1,14 @@
+{
+  "version": "1.0.0",
+  "min_version": "1.0.0",
+  "release_notes": "İlk iOS sürümü: Vitrin, 5 kaynakta arama, kaynak/altyazı seçimi, favoriler, izleme geçmişi ve dahili oynatıcı.",
+  "download_url": "https://github.com/Reckol17/FilmIzle/releases/latest",
+  "sites": {
+    "hdfilmkedisi": "https://hdfilmkedisi.com",
+    "ddizibox": "https://ddizibox.icu",
+    "dizibox": "https://www.dizibox.live",
+    "dizilife": "https://dizi90.life",
+    "dizipal": "https://dizipal2168.com",
+    "dizipalorj": "https://dizipalorjinal34.com"
+  }
+}

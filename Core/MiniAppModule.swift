@@ -1,0 +1,48 @@
+import SwiftUI
+
+struct MiniAppDescriptor: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let subtitle: String
+    let systemImage: String
+    let gradientColors: [Color]
+    let badge: String?
+    private let viewBuilder: (@escaping () -> Void) -> AnyView
+    private let onLaunchHandler: (() -> Void)?
+
+    init<Content: View>(
+        id: String,
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        gradientColors: [Color],
+        badge: String? = nil,
+        onLaunch: (() -> Void)? = nil,
+        @ViewBuilder makeView: @escaping (@escaping () -> Void) -> Content
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.systemImage = systemImage
+        self.gradientColors = gradientColors
+        self.badge = badge
+        self.onLaunchHandler = onLaunch
+        self.viewBuilder = { onExit in AnyView(makeView(onExit)) }
+    }
+
+    func prepareLaunch() {
+        onLaunchHandler?()
+    }
+
+    func makeRootView(onExit: @escaping () -> Void) -> AnyView {
+        viewBuilder(onExit)
+    }
+
+    static func == (lhs: MiniAppDescriptor, rhs: MiniAppDescriptor) -> Bool {
+        lhs.id == rhs.id
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+    }
+}

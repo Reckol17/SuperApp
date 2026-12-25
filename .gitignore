@@ -1,0 +1,22 @@
+# Secrets & Tokens
+.env
+.env.*
+*.token
+*token*.txt
+*secret*
+credentials.json
+
+# Xcode & Build Artifacts
+build/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# OS & Temp
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
