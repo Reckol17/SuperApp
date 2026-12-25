@@ -21,6 +21,53 @@ workflows:
           fi
           xcodegen --version
           xcodegen generate
+      - name: Build Release Unsigned .app & Verify Icon/Info.plist & Package .ipa
+        script: |
+          set -euo pipefail
+          xcodebuild \
+            -project SuperApp.xcodeproj \
+            -scheme SuperApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_IDENTITY="" \
+            clean build
+
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/SuperApp.app"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/Info.plist"
+          plutil -lint "$APP_PATH/Info.plist"
+
+          if ! ls "$APP_PATH"/AppIcon*.png >/dev/null 2>&1 && [ ! -f "$APP_PATH/Assets.car" ]; then
+            echo "App icon assets (AppIcon*.png or Assets.car) not found in $APP_PATH" >&2
+            exit 1
+          fi
+
+          rm -rf build/Payload build/SuperApp-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          (cd build && zip -qry SuperApp-unsigned.ipa Payload)
+          test -f build/SuperApp-unsigned.ipa
+    artifacts:
+      - build/SuperApp-unsigned.ipa
+
+  manual-tests:
+    name: Manual iOS Simulator Tests
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen & Generate Xcode Project
+        script: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+          xcodegen generate
       - name: Run Mandatory iOS Simulator Tests (SuperAppTests)
         script: |
           set -euo pipefail
@@ -50,35 +97,4 @@ workflows:
             -derivedDataPath build/TestDerivedData \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
-      - name: Build Release Unsigned .app & Verify Icon/Info.plist & Package .ipa
-        script: |
-          set -euo pipefail
-          xcodebuild \
-            -project SuperApp.xcodeproj \
-            -scheme SuperApp \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build/DerivedData \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            clean build
-
-          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/SuperApp.app"
-          test -d "$APP_PATH"
-          test -f "$APP_PATH/Info.plist"
-          plutil -lint "$APP_PATH/Info.plist"
-
-          if ! ls "$APP_PATH"/AppIcon*.png >/dev/null 2>&1 && [ ! -f "$APP_PATH/Assets.car" ]; then
-            echo "App icon assets (AppIcon*.png or Assets.car) not found in $APP_PATH" >&2
-            exit 1
-          fi
-
-          rm -rf build/Payload build/SuperApp-unsigned.ipa
-          mkdir -p build/Payload
-          cp -R "$APP_PATH" build/Payload/
-          (cd build && zip -qry SuperApp-unsigned.ipa Payload)
-          test -f build/SuperApp-unsigned.ipa
-    artifacts:
-      - build/SuperApp-unsigned.ipa
+            CODE_SIGNING_IDENTITY=""
