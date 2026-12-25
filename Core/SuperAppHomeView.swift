@@ -237,20 +237,29 @@ private struct AppModuleCard: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .top) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: app.gradientColors,
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
+                        if let assetImage = app.assetImage, !assetImage.isEmpty {
+                            Image(assetImage)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: 54, height: 54)
+                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .shadow(color: (app.gradientColors.first ?? .pink).opacity(0.45), radius: 10, x: 0, y: 6)
+                        } else {
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(
+                                    LinearGradient(
+                                        colors: app.gradientColors,
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
                                 )
-                            )
-                            .frame(width: 54, height: 54)
-                            .shadow(color: (app.gradientColors.first ?? .pink).opacity(0.45), radius: 10, x: 0, y: 6)
+                                .frame(width: 54, height: 54)
+                                .shadow(color: (app.gradientColors.first ?? .pink).opacity(0.45), radius: 10, x: 0, y: 6)
 
-                        Image(systemName: app.systemImage)
-                            .font(.system(size: 24, weight: .semibold))
-                            .foregroundStyle(.white)
+                            Image(systemName: app.systemImage)
+                                .font(.system(size: 24, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
                     }
 
                     Spacer()

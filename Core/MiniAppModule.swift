@@ -5,6 +5,7 @@ struct MiniAppDescriptor: Identifiable, Hashable {
     let title: String
     let subtitle: String
     let systemImage: String
+    let assetImage: String?
     let gradientColors: [Color]
     let badge: String?
     private let viewBuilder: (@escaping () -> Void) -> AnyView
@@ -16,6 +17,7 @@ struct MiniAppDescriptor: Identifiable, Hashable {
         title: String,
         subtitle: String,
         systemImage: String,
+        assetImage: String? = nil,
         gradientColors: [Color],
         badge: String? = nil,
         onLaunch: (() -> Void)? = nil,
@@ -26,6 +28,7 @@ struct MiniAppDescriptor: Identifiable, Hashable {
         self.title = title
         self.subtitle = subtitle
         self.systemImage = systemImage
+        self.assetImage = assetImage
         self.gradientColors = gradientColors
         self.badge = badge
         self.onLaunchHandler = onLaunch

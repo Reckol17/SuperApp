@@ -34,6 +34,7 @@ enum FilmIzleModule {
         title: "FilmIzle",
         subtitle: "Dizi & film izle, kaldığın yerden devam et",
         systemImage: "film.stack.fill",
+        assetImage: "FilmIzleIcon",
         gradientColors: [
             Color(red: 0.96, green: 0.24, blue: 0.49),
             Color(red: 0.58, green: 0.16, blue: 0.88)
