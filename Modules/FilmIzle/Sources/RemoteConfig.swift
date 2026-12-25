@@ -48,6 +48,19 @@ final class RemoteConfigManager: ObservableObject {
 
     private let lock = NSLock()
     private var lockedSites: RemoteSitesConfig = .fallback
+    private let configSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 10
+        cfg.timeoutIntervalForResource = 12
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg)
+    }()
+
+    func cancelRequests() {
+        configSession.getAllTasks { tasks in
+            tasks.forEach { $0.cancel() }
+        }
+    }
 
     var currentAppVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
@@ -134,7 +147,7 @@ final class RemoteConfigManager: ObservableObject {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
 
-        URLSession.shared.dataTask(with: req) { data, resp, err in
+        configSession.dataTask(with: req) { data, resp, err in
             DispatchQueue.main.async { self.isRefreshing = false }
             if let err = err {
                 let msg = "JSON güncellenemedi: \(err.localizedDescription)"

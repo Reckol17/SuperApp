@@ -48,6 +48,7 @@ final class LocalProxyServer {
     @discardableResult
     func start() -> Bool {
         if running { return true }
+        try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
         signal(SIGPIPE, SIG_IGN)
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
@@ -87,7 +88,17 @@ final class LocalProxyServer {
 
     func stop() {
         running = false
+        port = 0
         if listenFD >= 0 { Darwin.close(listenFD); listenFD = -1 }
+    }
+
+    func shutdownAndCleanup() {
+        stop()
+        setUpstreamAuth(cookieHeader: "", referer: "")
+        urlSession.getAllTasks { tasks in
+            tasks.forEach { $0.cancel() }
+        }
+        try? FileManager.default.removeItem(at: rootDir)
     }
 
     func cleanupOld(keeping sessionID: String) {

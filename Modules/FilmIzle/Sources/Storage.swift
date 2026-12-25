@@ -71,8 +71,15 @@ final class WatchHistoryStore: ObservableObject {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 8
         cfg.timeoutIntervalForResource = 10
+        cfg.urlCache = nil
         return URLSession(configuration: cfg)
     }()
+
+    func cancelSyncRequests() {
+        syncSession.getAllTasks { tasks in
+            tasks.forEach { $0.cancel() }
+        }
+    }
 
     private init() {
         reloadPublished()

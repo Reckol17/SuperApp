@@ -1,5 +1,9 @@
 import SwiftUI
 
+extension Notification.Name {
+    static let filmIzleForceShutdown = Notification.Name("SuperApp.FilmIzle.ForceShutdown")
+}
+
 enum FilmIzleModule {
     private static var isBootstrapped = false
 
@@ -15,6 +19,16 @@ enum FilmIzleModule {
         }
     }
 
+    static func shutdown() {
+        isBootstrapped = false
+        NotificationCenter.default.post(name: .filmIzleForceShutdown, object: nil)
+        LocalProxyServer.shared.shutdownAndCleanup()
+        CatalogService.shared.cancelAllRequests()
+        WatchHistoryStore.shared.cancelSyncRequests()
+        RemoteConfigManager.shared.cancelRequests()
+        WebViewHTMLFetcher.shared.teardown()
+    }
+
     static let descriptor = MiniAppDescriptor(
         id: "filmizle",
         title: "FilmIzle",
@@ -27,6 +41,9 @@ enum FilmIzleModule {
         badge: "HD",
         onLaunch: {
             bootstrapIfNeeded()
+        },
+        onShutdown: {
+            shutdown()
         }
     ) { onExit in
         RootTabView(onExit: onExit)

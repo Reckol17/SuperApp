@@ -173,6 +173,10 @@ final class PlayerViewModel: ObservableObject {
                 self?.saveProgressNow(forceSync: true)
             }
         }
+        let shutdownObs = NotificationCenter.default.addObserver(forName: .filmIzleForceShutdown, object: nil, queue: .main) { [weak self] _ in
+            self?.stop()
+        }
+        lifecycleObservers.append(shutdownObs)
     }
 
     private func removeLifecycleObservers() {
@@ -277,6 +281,7 @@ final class PlayerViewModel: ObservableObject {
         if let s = stallObs { NotificationCenter.default.removeObserver(s); stallObs = nil }
         player.pause()
         player.replaceCurrentItem(with: nil)
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         isPlaying = false
         isApplyingResume = false
         currentWatchKey = ""
@@ -454,10 +459,14 @@ struct CinemaPlayerView: View {
         }
         .statusBarHidden(true)
         .onAppear {
+            OrientationManager.shared.allowLandscape()
             vm.load(stream: stream, meta: meta, hasNext: hasNextEpisode)
             scheduleAutoHide()
         }
-        .onDisappear { vm.stop() }
+        .onDisappear {
+            vm.stop()
+            OrientationManager.shared.lockPortrait()
+        }
         .onChange(of: scenePhase) { newPhase in
             if newPhase != .active {
                 vm.saveProgressNow(forceSync: true)

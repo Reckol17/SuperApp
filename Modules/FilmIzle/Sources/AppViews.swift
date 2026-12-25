@@ -140,6 +140,16 @@ struct RootTabView: View {
                 secondaryButton: .cancel(Text("Sonra"))
             )
         }
+        .onReceive(NotificationCenter.default.publisher(for: .filmIzleForceShutdown)) { _ in
+            coordinator.activePlayback = nil
+            coordinator.sourceRequest = nil
+            coordinator.isLoadingStream = false
+        }
+        .onDisappear {
+            coordinator.activePlayback = nil
+            coordinator.sourceRequest = nil
+            coordinator.isLoadingStream = false
+        }
     }
 }
 

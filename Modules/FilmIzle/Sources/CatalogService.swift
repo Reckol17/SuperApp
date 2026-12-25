@@ -31,12 +31,22 @@ final class WebViewHTMLFetcher: NSObject, WKNavigationDelegate {
     private func ensureWebView() -> WKWebView {
         if let wv = webView { return wv }
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .default()
+        cfg.websiteDataStore = .nonPersistent()
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 600), configuration: cfg)
         wv.customUserAgent = kDesktopUserAgent
         wv.navigationDelegate = self
         webView = wv
         return wv
+    }
+
+    func teardown() {
+        DispatchQueue.main.async {
+            self.pendingSem?.signal()
+            self.pendingSem = nil
+            self.webView?.stopLoading()
+            self.webView?.navigationDelegate = nil
+            self.webView = nil
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { pendingSem?.signal() }
@@ -97,8 +107,15 @@ final class CatalogService {
         cfg.timeoutIntervalForRequest = 12
         cfg.timeoutIntervalForResource = 15
         cfg.httpShouldSetCookies = true
+        cfg.urlCache = nil
         return URLSession(configuration: cfg)
     }()
+
+    func cancelAllRequests() {
+        session.getAllTasks { tasks in
+            tasks.forEach { $0.cancel() }
+        }
+    }
 
     private func absURL(_ uri: String, baseURL: String) -> String {
         guard let base = URL(string: baseURL),

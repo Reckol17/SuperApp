@@ -9,6 +9,7 @@ struct MiniAppDescriptor: Identifiable, Hashable {
     let badge: String?
     private let viewBuilder: (@escaping () -> Void) -> AnyView
     private let onLaunchHandler: (() -> Void)?
+    private let onShutdownHandler: (() -> Void)?
 
     init<Content: View>(
         id: String,
@@ -18,6 +19,7 @@ struct MiniAppDescriptor: Identifiable, Hashable {
         gradientColors: [Color],
         badge: String? = nil,
         onLaunch: (() -> Void)? = nil,
+        onShutdown: (() -> Void)? = nil,
         @ViewBuilder makeView: @escaping (@escaping () -> Void) -> Content
     ) {
         self.id = id
@@ -27,11 +29,16 @@ struct MiniAppDescriptor: Identifiable, Hashable {
         self.gradientColors = gradientColors
         self.badge = badge
         self.onLaunchHandler = onLaunch
+        self.onShutdownHandler = onShutdown
         self.viewBuilder = { onExit in AnyView(makeView(onExit)) }
     }
 
     func prepareLaunch() {
         onLaunchHandler?()
+    }
+
+    func performShutdown() {
+        onShutdownHandler?()
     }
 
     func makeRootView(onExit: @escaping () -> Void) -> AnyView {
