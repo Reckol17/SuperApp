@@ -24,6 +24,15 @@ final class PlaybackCoordinator: ObservableObject {
     @Published var isLoadingStream = false
     @Published var errorAlert: String?
 
+    private var pendingLaunchAction: (() -> Void)?
+    private var pendingFallbackWorkItem: DispatchWorkItem?
+    private var recentProbedSessionIDs: Set<String> = []
+    private var loadGeneration: UInt64 = 0
+
+    func registerProbedSources(_ sources: [ProbedSource]) {
+        recentProbedSessionIDs = Set(sources.compactMap { $0.streamResult?.sessionID })
+    }
+
     func play(urls: [String], title: String, meta: [String: Any]?, hasNext: Bool = false, onNext: (() -> Void)? = nil) {
         let clean = urls.filter { !$0.isEmpty }
         guard !clean.isEmpty else { errorAlert = "Oynatılacak adres bulunamadı."; return }
@@ -34,37 +43,98 @@ final class PlaybackCoordinator: ObservableObject {
         launchSingle(url: clean[0], meta: meta, hasNext: hasNext, onNext: onNext)
     }
 
-    func launchPreProbed(_ probed: ProbedSource, meta: [String: Any]?, hasNext: Bool, onNext: (() -> Void)?) {
-        _ = LocalProxyServer.shared.ensureRunning()
-        if let res = probed.streamResult {
-            let finalRes = overrideWatchKeyIfNeeded(res, meta: meta)
-            LocalProxyServer.shared.cleanupOld(keeping: finalRes.sessionID)
-            activePlayback = ActivePlayback(stream: finalRes, sourceURL: probed.url, meta: meta, hasNext: hasNext, onNext: onNext)
+    /// Defers presenting `.fullScreenCover` until `.sheet` finishes dismissing so UIKit never drops or races the first cold-start presentation.
+    func selectFromSourcePicker(_ probed: ProbedSource, meta: [String: Any]?, hasNext: Bool, onNext: (() -> Void)?) {
+        pendingFallbackWorkItem?.cancel()
+        pendingFallbackWorkItem = nil
+        let action: () -> Void = { [weak self] in
+            self?.launchPreProbed(probed, meta: meta, hasNext: hasNext, onNext: onNext)
+        }
+        if sourceRequest != nil {
+            pendingLaunchAction = action
+            sourceRequest = nil
+            let fallback = DispatchWorkItem { [weak self] in
+                self?.handleSourceSheetDismissed()
+            }
+            pendingFallbackWorkItem = fallback
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: fallback)
         } else {
-            launchSingle(url: probed.url, meta: meta, hasNext: hasNext, onNext: onNext)
+            action()
         }
     }
 
+    func handleSourceSheetDismissed() {
+        pendingFallbackWorkItem?.cancel()
+        pendingFallbackWorkItem = nil
+        guard let action = pendingLaunchAction else { return }
+        pendingLaunchAction = nil
+        action()
+    }
+
+    func launchPreProbed(_ probed: ProbedSource, meta: [String: Any]?, hasNext: Bool, onNext: (() -> Void)?) {
+        let proxy = LocalProxyServer.shared
+        guard proxy.ensureRunning(), proxy.port > 0 else {
+            errorAlert = "Yerel akış sunucusu başlatılamadı."
+            return
+        }
+        if let res = probed.streamResult {
+            let manifestURL = proxy.rootDir
+                .appendingPathComponent(res.sessionID, isDirectory: true)
+                .appendingPathComponent("master.m3u8")
+            let sessionValid = (res.masterURL.port == Int(proxy.port))
+                && FileManager.default.fileExists(atPath: manifestURL.path)
+            if sessionValid {
+                let finalRes = overrideWatchKeyIfNeeded(res, meta: meta)
+                var keepIDs = recentProbedSessionIDs
+                keepIDs.insert(finalRes.sessionID)
+                proxy.cleanupOld(keepingSessionIDs: keepIDs)
+                activePlayback = ActivePlayback(stream: finalRes, sourceURL: probed.url, meta: meta, hasNext: hasNext, onNext: onNext)
+                return
+            }
+        }
+        launchSingle(url: probed.url, meta: meta, hasNext: hasNext, onNext: onNext)
+    }
+
     func launchSingle(url: String, meta: [String: Any]?, hasNext: Bool, onNext: (() -> Void)?) {
-        _ = LocalProxyServer.shared.ensureRunning()
+        guard LocalProxyServer.shared.ensureRunning(), LocalProxyServer.shared.port > 0 else {
+            errorAlert = "Yerel akış sunucusu başlatılamadı."
+            return
+        }
+        loadGeneration &+= 1
+        let gen = loadGeneration
         isLoadingStream = true
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let extractor = StreamExtractor()
                 let res = try extractor.extractMovie(pageURLString: url, proxy: LocalProxyServer.shared)
                 let finalRes = self.overrideWatchKeyIfNeeded(res, meta: meta)
-                LocalProxyServer.shared.cleanupOld(keeping: finalRes.sessionID)
                 DispatchQueue.main.async {
+                    guard self.loadGeneration == gen else { return }
+                    var keepIDs = self.recentProbedSessionIDs
+                    keepIDs.insert(finalRes.sessionID)
+                    LocalProxyServer.shared.cleanupOld(keepingSessionIDs: keepIDs)
                     self.isLoadingStream = false
                     self.activePlayback = ActivePlayback(stream: finalRes, sourceURL: url, meta: meta, hasNext: hasNext, onNext: onNext)
                 }
             } catch {
                 DispatchQueue.main.async {
+                    guard self.loadGeneration == gen else { return }
                     self.isLoadingStream = false
                     self.errorAlert = error.localizedDescription
                 }
             }
         }
+    }
+
+    func resetState() {
+        loadGeneration &+= 1
+        pendingFallbackWorkItem?.cancel()
+        pendingFallbackWorkItem = nil
+        pendingLaunchAction = nil
+        recentProbedSessionIDs.removeAll()
+        activePlayback = nil
+        sourceRequest = nil
+        isLoadingStream = false
     }
 
     private func overrideWatchKeyIfNeeded(_ res: MovieStreamResult, meta: [String: Any]?) -> MovieStreamResult {
@@ -75,7 +145,8 @@ final class PlaybackCoordinator: ObservableObject {
             sourceLabel: res.sourceLabel, masterURL: res.masterURL, audioCount: res.audioCount,
             subtitleCount: res.subtitleCount, watchKey: effectiveWK,
             resumeSeconds: WatchHistoryStore.shared.getResumeSeconds(key: effectiveWK),
-            comparedCount: res.comparedCount
+            comparedCount: res.comparedCount,
+            declaredBitrateKbps: res.declaredBitrateKbps
         )
     }
 }
@@ -134,11 +205,16 @@ struct RootTabView: View {
                 onClose: { coordinator.activePlayback = nil }
             )
         }
-        .sheet(item: $coordinator.sourceRequest) { req in
-            SourcePickerSheet(request: req) { picked in
-                coordinator.sourceRequest = nil
-                coordinator.launchPreProbed(picked, meta: req.meta, hasNext: req.hasNext, onNext: req.onNext)
-            }
+        .sheet(item: $coordinator.sourceRequest, onDismiss: {
+            coordinator.handleSourceSheetDismissed()
+        }) { req in
+            SourcePickerSheet(
+                request: req,
+                onProbed: { coordinator.registerProbedSources($0) },
+                onPick: { picked in
+                    coordinator.selectFromSourcePicker(picked, meta: req.meta, hasNext: req.hasNext, onNext: req.onNext)
+                }
+            )
         }
         .alert("Hata", isPresented: Binding(
             get: { coordinator.errorAlert != nil },
@@ -159,9 +235,7 @@ struct RootTabView: View {
             )
         }
         .onReceive(NotificationCenter.default.publisher(for: .filmIzleForceShutdown)) { _ in
-            coordinator.activePlayback = nil
-            coordinator.sourceRequest = nil
-            coordinator.isLoadingStream = false
+            coordinator.resetState()
         }
     }
 }
@@ -541,6 +615,7 @@ struct SeriesDetailView: View {
 
 struct SourcePickerSheet: View {
     let request: SourcePickerRequest
+    var onProbed: (([ProbedSource]) -> Void)? = nil
     let onPick: (ProbedSource) -> Void
 
     @State private var sources: [ProbedSource] = []
@@ -602,6 +677,7 @@ struct SourcePickerSheet: View {
                 DispatchQueue.global(qos: .userInitiated).async {
                     let list = StreamExtractor().listStreamSources(urls: request.urls, proxy: LocalProxyServer.shared)
                     DispatchQueue.main.async {
+                        self.onProbed?(list)
                         self.sources = list
                         self.isProbing = false
                     }

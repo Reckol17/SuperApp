@@ -14,9 +14,10 @@ final class DoHHTTPClient {
     static let shared = DoHHTTPClient()
 
     private let lock = NSLock()
-    private var ipCache: [String: String] = [:]
+    private var ipCache: [String: [String]] = [:]
     private var dohPreferredHosts: Set<String> = []
     private let nwQueue = DispatchQueue(label: "com.filmizle.ios.doh.nw", qos: .userInitiated, attributes: .concurrent)
+    private let tlsVerifyQueue = DispatchQueue(label: "com.filmizle.ios.doh.tlsverify", qos: .userInitiated, attributes: .concurrent)
 
     private let dohSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -102,13 +103,13 @@ final class DoHHTTPClient {
         return false
     }
 
-    func resolveIP(for host: String) -> String? {
+    func resolveIPs(for host: String) -> [String] {
         let h = host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !h.isEmpty, h != "127.0.0.1", h != "localhost", h != "1.1.1.1", h != "dns.google" else {
-            return nil
+        guard !h.isEmpty, h != "127.0.0.1", h != "localhost", h != "1.1.1.1", h != "1.0.0.1", h != "dns.google" else {
+            return []
         }
         lock.lock()
-        if let cached = ipCache[h] {
+        if let cached = ipCache[h], !cached.isEmpty {
             lock.unlock()
             return cached
         }
@@ -117,6 +118,7 @@ final class DoHHTTPClient {
         let enc = h.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? h
         let endpoints = [
             "https://1.1.1.1/dns-query?name=\(enc)&type=A",
+            "https://1.0.0.1/dns-query?name=\(enc)&type=A",
             "https://dns.google/resolve?name=\(enc)&type=A"
         ]
         for ep in endpoints {
@@ -125,29 +127,35 @@ final class DoHHTTPClient {
             req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
             req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
             let sem = DispatchSemaphore(value: 0)
-            var foundIP: String?
+            var foundIPs: [String] = []
             let task = dohSession.dataTask(with: req) { data, _, _ in
                 defer { sem.signal() }
                 guard let data = data,
                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let answers = obj["Answer"] as? [[String: Any]] else { return }
                 for ans in answers {
-                    if (ans["type"] as? Int) == 1, let ip = ans["data"] as? String, !ip.isEmpty {
-                        foundIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-                        break
+                    if (ans["type"] as? Int) == 1, let rawIP = ans["data"] as? String {
+                        let ip = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !ip.isEmpty && !ip.hasPrefix("146.112.61.") && !foundIPs.contains(ip) {
+                            foundIPs.append(ip)
+                        }
                     }
                 }
             }
             task.resume()
             if sem.wait(timeout: .now() + 5) == .timedOut { task.cancel() }
-            if let ip = foundIP {
+            if !foundIPs.isEmpty {
                 lock.lock()
-                ipCache[h] = ip
+                ipCache[h] = foundIPs
                 lock.unlock()
-                return ip
+                return foundIPs
             }
         }
-        return nil
+        return []
+    }
+
+    func resolveIP(for host: String) -> String? {
+        resolveIPs(for: host).first
     }
 
     struct Response {
@@ -173,14 +181,10 @@ final class DoHHTTPClient {
             guard let host = currentURL.host,
                   let scheme = currentURL.scheme?.lowercased(),
                   scheme == "https" else { return nil }
-            guard let ip = resolveIP(for: host) else { return nil }
+            let ips = Array(resolveIPs(for: host).prefix(2))
+            guard !ips.isEmpty else { return nil }
             let portNum = UInt16(currentURL.port ?? 443)
             guard let nwPort = NWEndpoint.Port(rawValue: portNum) else { return nil }
-
-            let tlsOptions = NWProtocolTLS.Options()
-            sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, host)
-            let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
-            let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: params)
 
             var pathAndQuery = currentURL.path.isEmpty ? "/" : currentURL.path
             if let q = currentURL.query, !q.isEmpty { pathAndQuery += "?\(q)" }
@@ -207,107 +211,292 @@ final class DoHHTTPClient {
             var rawReq = Data((reqLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
             if let b = currentBody, !b.isEmpty { rawReq.append(b) }
 
-            let doneSem = DispatchSemaphore(value: 0)
-            let stateLock = NSLock()
-            var finished = false
-            var received = Data()
-            var failed = false
+            var attemptResponse: (statusCode: Int, headers: [String: String], body: Data)?
+            let perIPTimeout = ips.count > 1 ? max(4.0, timeout * 0.65) : timeout
 
-            func finish(isError: Bool) {
-                stateLock.lock()
-                if !finished {
-                    finished = true
-                    failed = isError
-                    doneSem.signal()
-                }
-                stateLock.unlock()
-            }
-
-            func readLoop() {
-                conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
-                    if let d = data, !d.isEmpty {
-                        stateLock.lock()
-                        received.append(d)
-                        stateLock.unlock()
-                    }
-                    if isComplete {
-                        finish(isError: false)
-                        return
-                    }
-                    if error != nil {
-                        stateLock.lock()
-                        let hasData = !received.isEmpty
-                        stateLock.unlock()
-                        finish(isError: !hasData)
-                        return
-                    }
-                    readLoop()
-                }
-            }
-
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    conn.send(content: rawReq, completion: .contentProcessed { err in
-                        if err != nil {
-                            finish(isError: true)
-                        } else {
-                            readLoop()
-                        }
-                    })
-                case .failed, .cancelled:
-                    stateLock.lock()
-                    let hasData = !received.isEmpty
-                    stateLock.unlock()
-                    finish(isError: !hasData)
-                default:
+            for ip in ips {
+                if let parsed = executeSingleIPRequest(
+                    ip: ip,
+                    host: host,
+                    nwPort: nwPort,
+                    rawReq: rawReq,
+                    requestMethod: currentMethod,
+                    timeout: perIPTimeout
+                ) {
+                    attemptResponse = parsed
                     break
                 }
             }
 
-            conn.start(queue: nwQueue)
-            let waitRes = doneSem.wait(timeout: .now() + timeout)
-            conn.cancel()
-            if waitRes == .timedOut || failed { return nil }
+            guard let resp = attemptResponse else { return nil }
 
-            let sep = Data([13, 10, 13, 10])
-            guard let sepRange = received.range(of: sep) else { return nil }
-            let headerData = received.subdata(in: 0..<sepRange.lowerBound)
-            var bodyData = received.subdata(in: sepRange.upperBound..<received.count)
-
-            guard let headerStr = String(data: headerData, encoding: .utf8) ?? String(data: headerData, encoding: .isoLatin1) else {
-                return nil
-            }
-            let hLines = headerStr.components(separatedBy: "\r\n")
-            guard let statusLine = hLines.first else { return nil }
-            let sParts = statusLine.components(separatedBy: " ")
-            guard sParts.count >= 2, let statusCode = Int(sParts[1]) else { return nil }
-
-            var respHeaders: [String: String] = [:]
-            for line in hLines.dropFirst() {
-                if let idx = line.firstIndex(of: ":") {
-                    let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
-                    let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
-                    respHeaders[k] = v
-                }
-            }
-
-            if (301...308).contains(statusCode), let loc = respHeaders["location"],
+            if (301...308).contains(resp.statusCode), let loc = resp.headers["location"],
                let nextURL = URL(string: loc, relativeTo: currentURL)?.absoluteURL {
                 currentURL = nextURL
-                if statusCode == 301 || statusCode == 302 || statusCode == 303 {
+                if resp.statusCode == 301 || resp.statusCode == 302 || resp.statusCode == 303 {
                     currentMethod = "GET"
                     currentBody = nil
                 }
                 continue
             }
 
-            if let te = respHeaders["transfer-encoding"], te.lowercased().contains("chunked") {
-                bodyData = decodeChunked(bodyData)
-            }
-
             markNeedsDoH(host)
-            return Response(data: bodyData, statusCode: statusCode, headers: respHeaders, finalURL: currentURL)
+            return Response(data: resp.body, statusCode: resp.statusCode, headers: resp.headers, finalURL: currentURL)
+        }
+        return nil
+    }
+
+    private func executeSingleIPRequest(
+        ip: String,
+        host: String,
+        nwPort: NWEndpoint.Port,
+        rawReq: Data,
+        requestMethod: String,
+        timeout: TimeInterval
+    ) -> (statusCode: Int, headers: [String: String], body: Data)? {
+        let tlsOptions = NWProtocolTLS.Options()
+        let secOpts = tlsOptions.securityProtocolOptions
+        sec_protocol_options_set_tls_server_name(secOpts, host)
+        sec_protocol_options_add_tls_application_protocol(secOpts, "http/1.1")
+        // Critical on iOS: NWConnection initialized with an IP literal validates SecTrust against the IP
+        // unless we explicitly evaluate SSL trust against the SNI hostname.
+        sec_protocol_options_set_verify_block(
+            secOpts,
+            { _, secTrust, complete in
+                let trust = sec_trust_copy_ref(secTrust).takeRetainedValue()
+                let policy = SecPolicyCreateSSL(true, host as CFString)
+                _ = SecTrustSetPolicies(trust, policy)
+                var cfErr: CFError?
+                let trusted = SecTrustEvaluateWithError(trust, &cfErr)
+                complete(trusted)
+            },
+            tlsVerifyQueue
+        )
+
+        let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: params)
+
+        let doneSem = DispatchSemaphore(value: 0)
+        let stateLock = NSLock()
+        var finished = false
+        var received = Data()
+        var failed = false
+
+        func finish(isError: Bool) {
+            stateLock.lock()
+            if !finished {
+                finished = true
+                failed = isError
+                doneSem.signal()
+            }
+            stateLock.unlock()
+        }
+
+        func readLoop() {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+                var framedComplete = false
+                if let d = data, !d.isEmpty {
+                    stateLock.lock()
+                    received.append(d)
+                    if let self = self {
+                        framedComplete = self.isHTTPResponseComplete(received, requestMethod: requestMethod)
+                    }
+                    stateLock.unlock()
+                }
+                if framedComplete || isComplete {
+                    finish(isError: false)
+                    return
+                }
+                if error != nil {
+                    stateLock.lock()
+                    let hasData = !received.isEmpty
+                    stateLock.unlock()
+                    finish(isError: !hasData)
+                    return
+                }
+                readLoop()
+            }
+        }
+
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                conn.send(content: rawReq, completion: .contentProcessed { err in
+                    if err != nil {
+                        finish(isError: true)
+                    } else {
+                        readLoop()
+                    }
+                })
+            case .failed, .cancelled:
+                stateLock.lock()
+                let hasData = !received.isEmpty
+                stateLock.unlock()
+                finish(isError: !hasData)
+            default:
+                break
+            }
+        }
+
+        conn.start(queue: nwQueue)
+        let waitRes = doneSem.wait(timeout: .now() + timeout)
+        conn.cancel()
+
+        stateLock.lock()
+        let rawSnapshot = received
+        let didFail = failed
+        stateLock.unlock()
+
+        if didFail { return nil }
+        if waitRes == .timedOut && !isHTTPResponseComplete(rawSnapshot, requestMethod: requestMethod) {
+            return nil
+        }
+        return parseRawHTTPResponse(rawSnapshot, requestMethod: requestMethod)
+    }
+
+    func parseRawHTTPResponse(_ raw: Data, requestMethod: String = "GET") -> (statusCode: Int, headers: [String: String], body: Data)? {
+        let sep = Data([13, 10, 13, 10])
+        guard let sepRange = raw.range(of: sep) else { return nil }
+        let headerData = raw.subdata(in: 0..<sepRange.lowerBound)
+        var bodyData = raw.subdata(in: sepRange.upperBound..<raw.count)
+
+        guard let headerStr = String(data: headerData, encoding: .utf8) ?? String(data: headerData, encoding: .isoLatin1) else {
+            return nil
+        }
+        let hLines = headerStr.components(separatedBy: "\r\n")
+        guard let statusLine = hLines.first else { return nil }
+        let sParts = statusLine.split(separator: " ")
+        guard sParts.count >= 2, let statusCode = Int(sParts[1]) else { return nil }
+
+        var respHeaders: [String: String] = [:]
+        var setCookies: [String] = []
+        for line in hLines.dropFirst() {
+            if let idx = line.firstIndex(of: ":") {
+                let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                if k == "set-cookie" {
+                    setCookies.append(v)
+                } else {
+                    respHeaders[k] = v
+                }
+            }
+        }
+        if !setCookies.isEmpty {
+            respHeaders["set-cookie"] = setCookies.joined(separator: ", ")
+        }
+
+        if requestMethod.uppercased() == "HEAD" || statusCode == 204 || statusCode == 304 {
+            return (statusCode, respHeaders, Data())
+        }
+
+        if let te = respHeaders["transfer-encoding"], te.lowercased().contains("chunked") {
+            bodyData = decodeChunked(bodyData)
+        } else if let clStr = respHeaders["content-length"], let cl = Int(clStr), cl >= 0, bodyData.count > cl {
+            bodyData = bodyData.prefix(cl)
+        }
+
+        if let ce = respHeaders["content-encoding"]?.lowercased(), !bodyData.isEmpty {
+            if ce.contains("gzip") {
+                bodyData = decompressGzip(bodyData) ?? bodyData
+            } else if ce.contains("deflate") {
+                bodyData = decompressDeflate(bodyData) ?? bodyData
+            }
+        }
+
+        return (statusCode, respHeaders, bodyData)
+    }
+
+    private func isHTTPResponseComplete(_ raw: Data, requestMethod: String) -> Bool {
+        let sep = Data([13, 10, 13, 10])
+        guard let sepRange = raw.range(of: sep) else { return false }
+        let headerData = raw.subdata(in: 0..<sepRange.lowerBound)
+        guard let headerStr = String(data: headerData, encoding: .isoLatin1) else { return false }
+        let hLines = headerStr.components(separatedBy: "\r\n")
+        guard let statusLine = hLines.first else { return false }
+        let sParts = statusLine.split(separator: " ")
+        guard sParts.count >= 2, let statusCode = Int(sParts[1]) else { return false }
+
+        if requestMethod.uppercased() == "HEAD" || statusCode == 204 || statusCode == 304 || (100...199).contains(statusCode) {
+            return true
+        }
+
+        var te = ""
+        var cl: Int?
+        for line in hLines.dropFirst() {
+            if let idx = line.firstIndex(of: ":") {
+                let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                if k == "transfer-encoding" { te = v.lowercased() }
+                else if k == "content-length" { cl = Int(v) }
+            }
+        }
+
+        let bodyStart = sepRange.upperBound
+        if te.contains("chunked") {
+            var idx = bodyStart
+            let crlf = Data([13, 10])
+            while idx < raw.count {
+                guard let lineEnd = raw.range(of: crlf, in: idx..<raw.count) else { return false }
+                let sizeStr = String(data: raw.subdata(in: idx..<lineEnd.lowerBound), encoding: .ascii)?
+                    .components(separatedBy: ";").first?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard let chunkSize = Int(sizeStr, radix: 16) else { return true }
+                idx = lineEnd.upperBound
+                if chunkSize == 0 {
+                    return raw.count >= idx + 2
+                }
+                guard raw.count >= idx + chunkSize + 2 else { return false }
+                idx += chunkSize + 2
+            }
+            return false
+        }
+
+        if let expectedLen = cl, expectedLen >= 0 {
+            return (raw.count - bodyStart) >= expectedLen
+        }
+        return false
+    }
+
+    func decompressGzip(_ data: Data) -> Data? {
+        guard data.count > 18 else { return nil }
+        let bytes = [UInt8](data)
+        guard bytes[0] == 0x1f, bytes[1] == 0x8b, bytes[2] == 0x08 else { return nil }
+        let flags = bytes[3]
+        var offset = 10
+        if (flags & 0x04) != 0 {
+            guard offset + 2 <= bytes.count else { return nil }
+            let xlen = Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+            offset += 2 + xlen
+        }
+        if (flags & 0x08) != 0 {
+            while offset < bytes.count && bytes[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if (flags & 0x10) != 0 {
+            while offset < bytes.count && bytes[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if (flags & 0x02) != 0 {
+            offset += 2
+        }
+        let end = bytes.count - 8
+        guard offset < end else { return nil }
+        let rawDeflate = data.subdata(in: offset..<end)
+        guard let ns = try? (rawDeflate as NSData).decompressed(using: .zlib) else { return nil }
+        return Data(referencing: ns)
+    }
+
+    func decompressDeflate(_ data: Data) -> Data? {
+        guard !data.isEmpty else { return Data() }
+        if let ns = try? (data as NSData).decompressed(using: .zlib) {
+            return Data(referencing: ns)
+        }
+        // RFC 1950 2-byte zlib header + 4-byte Adler32 trailer
+        if data.count > 6 {
+            let stripped = data.subdata(in: 2..<(data.count - 4))
+            if let ns = try? (stripped as NSData).decompressed(using: .zlib) {
+                return Data(referencing: ns)
+            }
         }
         return nil
     }
@@ -447,6 +636,14 @@ func cleanVTT(_ raw: String) -> String {
     if let fontClose = try? NSRegularExpression(pattern: "</font>", options: [.caseInsensitive]) {
         text = fontClose.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
     }
+    // Convert SRT comma-formatted cue timestamps (00:01:02,345 --> 00:01:05,678) to WebVTT dot format
+    if let srtCueRx = try? NSRegularExpression(pattern: "(\\d{1,2}:\\d{2}:\\d{2}),(\\d{3})(?=\\s*-->)|(?<=-->\\s*)(\\d{1,2}:\\d{2}:\\d{2}),(\\d{3})") {
+        let ns = text as NSString
+        let matches = srtCueRx.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        if !matches.isEmpty, let commaTimeRx = try? NSRegularExpression(pattern: "(\\d{1,2}:\\d{2}:\\d{2}),(\\d{3})") {
+            text = commaTimeRx.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1.$2")
+        }
+    }
     let lines = text.components(separatedBy: "\n")
     if let first = lines.first, first.uppercased().hasPrefix("WEBVTT") {
         let rest = lines.dropFirst().joined(separator: "\n")
@@ -490,8 +687,12 @@ func normalizeTurkishLower(_ text: String) -> String {
 }
 
 func normalizeCatalogKey(_ title: String) -> String {
-    var s = normalizeTurkishLower(title)
+    var s = normalizeTurkishLower(htmlUnescapeBasic(title))
         .folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+    if let yrSuffix = try? NSRegularExpression(pattern: "[\\(\\[](?:19|20)\\d{2}[\\)\\]]\\s*$") {
+        s = yrSuffix.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")
+    }
+    s = s.replacingOccurrences(of: "&", with: " ve ")
     for word in ["dizi", "film", "izle", "hd", "turkce", "dublaj", "altyazili"] {
         if let r = try? NSRegularExpression(pattern: "\\b\(word)\\b") {
             s = r.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: " ")

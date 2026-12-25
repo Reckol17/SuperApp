@@ -41,6 +41,7 @@ final class PlayerViewModel: ObservableObject {
     var isSeeking = false
     private var timeObserver: Any?
     private var statusObs: NSKeyValueObservation?
+    private var keepUpObs: NSKeyValueObservation?
     private var timeControlObs: NSKeyValueObservation?
     private var stallObs: NSObjectProtocol?
     private var failedToEndObs: NSObjectProtocol?
@@ -52,6 +53,8 @@ final class PlayerViewModel: ObservableObject {
     private var currentMeta: [String: Any]?
     private var pendingResume = 0
     private var isApplyingResume = false
+    private var hasStartedPlayingOnce = false
+    private var lastObservedTime: Double = 0
     private var lastSavedTick = 0
     private var hasNextEpisode = false
 
@@ -81,14 +84,19 @@ final class PlayerViewModel: ObservableObject {
         return parts.count <= (currentStream == nil ? 0 : 1) ? fallback : parts.joined(separator: " • ")
     }
 
-    func load(stream: MovieStreamResult, meta: [String: Any]?, hasNext: Bool) {
+    func load(stream: MovieStreamResult, meta: [String: Any]?, hasNext: Bool, timeoutSeconds: TimeInterval = 15) {
         stop(deactivateAudioSession: false)
         loadingStageText = "1/3 Kaynak doğrulanıyor"
         errorMessage = nil
         isBuffering = true
+        hasStartedPlayingOnce = false
+        lastObservedTime = 0
+        audioOptions = []
+        subtitleOptions = []
+        selectedSubtitleIndex = -1
 
         loadingStageText = "2/3 Proxy hazırlanıyor"
-        guard LocalProxyServer.shared.ensureRunning() else {
+        guard LocalProxyServer.shared.ensureRunning(), LocalProxyServer.shared.port > 0 else {
             isBuffering = false
             errorMessage = "2/3 Proxy başlatılamadı (port alınamadı)."
             return
@@ -128,19 +136,19 @@ final class PlayerViewModel: ObservableObject {
         let asset = AVURLAsset(url: stream.masterURL)
         let item = AVPlayerItem(asset: asset)
         item.preferredPeakBitRate = 0
-        item.preferredForwardBufferDuration = 30
+        item.preferredForwardBufferDuration = 4
         player.automaticallyWaitsToMinimizeStalling = true
         player.replaceCurrentItem(with: item)
 
-        scheduleLoadTimeout(for: item)
+        scheduleLoadTimeout(for: item, seconds: timeoutSeconds)
 
         statusObs = item.observe(\.status, options: [.new, .initial]) { [weak self] obs, _ in
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self = self, self.player.currentItem === obs else { return }
                 switch obs.status {
                 case .readyToPlay:
                     self.loadingStageText = "3/3 Oynatıcı hazır"
-                    self.populateTracks(asset: asset, item: obs)
+                    self.populateTracksAsync(asset: asset, item: obs)
                     let dur = CMTimeGetSeconds(obs.duration)
                     if dur.isFinite && dur > 0 { self.duration = dur }
                     if self.pendingResume > 0 {
@@ -149,11 +157,11 @@ final class PlayerViewModel: ObservableObject {
                         self.currentTime = sec
                         self.player.seek(
                             to: CMTime(seconds: sec, preferredTimescale: 600),
-                            toleranceBefore: .zero,
-                            toleranceAfter: .zero
+                            toleranceBefore: CMTime(seconds: 1, preferredTimescale: 600),
+                            toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600)
                         ) { [weak self] _ in
                             DispatchQueue.main.async {
-                                guard let self = self else { return }
+                                guard let self = self, self.player.currentItem === obs else { return }
                                 self.isApplyingResume = false
                                 self.lastSavedTick = Int(sec)
                                 self.player.play()
@@ -163,6 +171,7 @@ final class PlayerViewModel: ObservableObject {
                     } else {
                         self.isApplyingResume = false
                         if self.player.timeControlStatus == .playing {
+                            self.hasStartedPlayingOnce = true
                             self.cancelLoadTimeout()
                             self.isBuffering = false
                         } else if self.player.rate == 0 {
@@ -181,19 +190,37 @@ final class PlayerViewModel: ObservableObject {
             }
         }
 
-        timeControlObs = player.observe(\.timeControlStatus, options: [.new, .old]) { [weak self] p, change in
+        keepUpObs = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new, .initial]) { [weak self] obs, _ in
+            DispatchQueue.main.async {
+                guard let self = self, self.player.currentItem === obs else { return }
+                if obs.status == .readyToPlay && obs.isPlaybackLikelyToKeepUp && !self.isApplyingResume && self.errorMessage == nil {
+                    if self.player.rate == 0 {
+                        self.player.play()
+                        self.isPlaying = true
+                    }
+                    if self.player.timeControlStatus == .playing {
+                        self.hasStartedPlayingOnce = true
+                        self.cancelLoadTimeout()
+                        self.isBuffering = false
+                    }
+                }
+            }
+        }
+
+        timeControlObs = player.observe(\.timeControlStatus, options: [.initial, .new, .old]) { [weak self] p, change in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 let playingNow = (p.timeControlStatus == .playing)
                 self.isPlaying = playingNow
                 if playingNow {
+                    self.hasStartedPlayingOnce = true
                     self.cancelLoadTimeout()
                     self.isBuffering = false
                 } else if p.timeControlStatus == .waitingToPlayAtSpecifiedRate && self.errorMessage == nil {
                     self.isBuffering = true
                     self.loadingStageText = "3/3 Oynatıcı tamponluyor"
-                    if let curItem = p.currentItem {
-                        self.scheduleLoadTimeout(for: curItem)
+                    if let curItem = p.currentItem, (self.hasStartedPlayingOnce || self.loadTimeoutWorkItem == nil) {
+                        self.scheduleLoadTimeout(for: curItem, seconds: timeoutSeconds)
                     }
                 }
                 if let pErr = p.error {
@@ -224,17 +251,24 @@ final class PlayerViewModel: ObservableObject {
             }
         }
 
-        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] time in
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.25, preferredTimescale: 600), queue: .main) { [weak self] time in
             guard let self = self, !self.isSeeking, !self.isApplyingResume, let item = self.player.currentItem else { return }
             let cur = CMTimeGetSeconds(time)
             let dur = CMTimeGetSeconds(item.duration)
-            let playingNow = self.player.rate > 0 && self.player.timeControlStatus == .playing
+            let timeAdvanced = cur.isFinite && cur > 0.05 && cur > (self.lastObservedTime + 0.02)
+            let playingNow = (self.player.rate > 0 && self.player.timeControlStatus == .playing) || (self.player.rate > 0 && timeAdvanced)
             self.isPlaying = playingNow
-            if playingNow && self.isBuffering {
-                self.cancelLoadTimeout()
-                self.isBuffering = false
+            if playingNow {
+                self.hasStartedPlayingOnce = true
+                if self.isBuffering {
+                    self.cancelLoadTimeout()
+                    self.isBuffering = false
+                }
             }
-            if cur.isFinite { self.currentTime = max(0, cur) }
+            if cur.isFinite {
+                self.lastObservedTime = max(0, cur)
+                self.currentTime = max(0, cur)
+            }
             let durInt = (dur.isFinite && dur > 0) ? Int(dur) : 0
             if dur.isFinite && dur > 0 {
                 self.duration = dur
@@ -300,27 +334,38 @@ final class PlayerViewModel: ObservableObject {
         }
     }
 
-    private func populateTracks(asset: AVAsset, item: AVPlayerItem) {
-        if let audioGroup = asset.mediaSelectionGroup(forMediaCharacteristic: .audible), audioGroup.options.count > 1 {
-            audioOptions = audioGroup.options
-            var defIdx = 0
-            for (i, opt) in audioOptions.enumerated() {
-                if opt.displayName.lowercased().contains("türk") || opt.extendedLanguageTag?.lowercased().hasPrefix("tr") == true {
-                    defIdx = i; break
+    private func populateTracksAsync(asset: AVURLAsset, item: AVPlayerItem) {
+        Task { [weak self] in
+            let audioGroup = try? await asset.loadMediaSelectionGroup(for: .audible)
+            let subGroup = try? await asset.loadMediaSelectionGroup(for: .legible)
+            await MainActor.run {
+                guard let self = self, self.player.currentItem === item else { return }
+                if let audioGroup = audioGroup, audioGroup.options.count > 1 {
+                    self.audioOptions = audioGroup.options
+                    var defIdx = 0
+                    for (i, opt) in self.audioOptions.enumerated() {
+                        if opt.displayName.lowercased().contains("türk") || opt.extendedLanguageTag?.lowercased().hasPrefix("tr") == true {
+                            defIdx = i; break
+                        }
+                    }
+                    self.selectedAudioIndex = defIdx
+                    if item.currentMediaSelection.selectedMediaOption(in: audioGroup) != self.audioOptions[defIdx] {
+                        item.select(self.audioOptions[defIdx], in: audioGroup)
+                    }
+                } else {
+                    self.audioOptions = []
+                }
+
+                if let subGroup = subGroup, !subGroup.options.isEmpty {
+                    self.subtitleOptions = subGroup.options
+                    self.selectedSubtitleIndex = -1
+                    if item.currentMediaSelection.selectedMediaOption(in: subGroup) != nil {
+                        item.select(nil, in: subGroup)
+                    }
+                } else {
+                    self.subtitleOptions = []
                 }
             }
-            selectedAudioIndex = defIdx
-            item.select(audioOptions[defIdx], in: audioGroup)
-        } else {
-            audioOptions = []
-        }
-
-        if let subGroup = asset.mediaSelectionGroup(forMediaCharacteristic: .legible), !subGroup.options.isEmpty {
-            subtitleOptions = subGroup.options
-            selectedSubtitleIndex = -1
-            item.select(nil, in: subGroup)
-        } else {
-            subtitleOptions = []
         }
     }
 
@@ -375,22 +420,23 @@ final class PlayerViewModel: ObservableObject {
         loadTimeoutWorkItem = nil
     }
 
-    private func scheduleLoadTimeout(for item: AVPlayerItem) {
+    private func scheduleLoadTimeout(for item: AVPlayerItem, seconds: TimeInterval = 15) {
         cancelLoadTimeout()
+        let secsInt = Int(round(seconds))
         let work = DispatchWorkItem { [weak self, weak item] in
             guard let self = self, let item = item, self.player.currentItem === item else { return }
-            let notPlayingYet = (item.status != .readyToPlay) || (self.player.timeControlStatus != .playing)
+            let notPlayingYet = (item.status != .readyToPlay) || (!self.hasStartedPlayingOnce && self.player.timeControlStatus != .playing)
             if notPlayingYet && self.errorMessage == nil {
                 self.isBuffering = false
                 self.isApplyingResume = false
                 self.errorMessage = self.technicalErrorDetail(
                     item: item,
-                    fallback: "15 sn zaman aşımı (\(self.loadingStageText)). Kaynak veya akış yanıt vermedi."
+                    fallback: "\(secsInt) sn zaman aşımı (\(self.loadingStageText)). Kaynak veya akış yanıt vermedi."
                 )
             }
         }
         loadTimeoutWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
     func retryCurrentStream() -> Bool {
@@ -414,6 +460,7 @@ final class PlayerViewModel: ObservableObject {
         cancelLoadTimeout()
         UIApplication.shared.isIdleTimerDisabled = false
         statusObs?.invalidate(); statusObs = nil
+        keepUpObs?.invalidate(); keepUpObs = nil
         timeControlObs?.invalidate(); timeControlObs = nil
         if let obs = timeObserver { player.removeTimeObserver(obs); timeObserver = nil }
         if let s = stallObs { NotificationCenter.default.removeObserver(s); stallObs = nil }
@@ -425,7 +472,10 @@ final class PlayerViewModel: ObservableObject {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
         isPlaying = false
+        isBuffering = false
         isApplyingResume = false
+        hasStartedPlayingOnce = false
+        lastObservedTime = 0
         currentWatchKey = ""
     }
 }
@@ -655,13 +705,14 @@ struct CinemaPlayerView: View {
         .statusBarHidden(true)
         .onAppear {
             OrientationManager.shared.allowLandscape()
-            if loadedSessionID != stream.sessionID {
+            if loadedSessionID != stream.sessionID || vm.player.currentItem == nil {
                 loadedSessionID = stream.sessionID
                 vm.load(stream: stream, meta: meta, hasNext: hasNextEpisode)
             }
             scheduleAutoHide()
         }
         .onDisappear {
+            loadedSessionID = nil
             vm.stop()
             OrientationManager.shared.lockPortrait()
         }

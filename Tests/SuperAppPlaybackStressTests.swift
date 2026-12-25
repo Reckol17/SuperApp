@@ -2,6 +2,7 @@ import XCTest
 import AVFoundation
 import CoreVideo
 import Network
+import UniformTypeIdentifiers
 @testable import SuperApp
 
 // MARK: - Temporary Local Upstream HTTP Server (NWListener)
@@ -10,12 +11,12 @@ private final class TestUpstreamHTTPServer {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.reckol17.superapp.test.upstream")
     private let lock = NSLock()
-    private var routes: [String: (contentType: String, data: Data)] = [:]
+    private var routes: [String: (contentType: String, data: Data, requiredHeaders: [String: String])] = [:]
     private(set) var port: UInt16 = 0
 
-    func setRoute(_ path: String, contentType: String, data: Data) {
+    func setRoute(_ path: String, contentType: String, data: Data, requiredHeaders: [String: String] = [:]) {
         lock.lock()
-        routes[path] = (contentType, data)
+        routes[path] = (contentType, data, requiredHeaders)
         lock.unlock()
     }
 
@@ -95,10 +96,15 @@ private final class TestUpstreamHTTPServer {
         let method = parts[0].uppercased()
         let path = parts[1].components(separatedBy: "?").first ?? "/"
 
-        var rangeHeader: String?
-        for line in lines.dropFirst() where line.lowercased().hasPrefix("range:") {
-            rangeHeader = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+        var reqHeaders: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let idx = line.firstIndex(of: ":") {
+                let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                reqHeaders[k] = v
+            }
         }
+        let rangeHeader = reqHeaders["range"]
 
         lock.lock()
         let entry = routes[path]
@@ -108,6 +114,15 @@ private final class TestUpstreamHTTPServer {
             let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             connection.send(content: resp.data(using: .utf8), completion: .contentProcessed { _ in connection.cancel() })
             return
+        }
+
+        for (reqKey, expectedVal) in item.requiredHeaders {
+            let actual = reqHeaders[reqKey.lowercased()] ?? ""
+            if !actual.contains(expectedVal) {
+                let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                connection.send(content: resp.data(using: .utf8), completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
         }
 
         let fullData = item.data
@@ -141,9 +156,106 @@ private final class TestUpstreamHTTPServer {
     }
 }
 
-// MARK: - Valid Test MP4 Generator (AVAssetWriter)
+// MARK: - Valid Test MP4 & HLS fMP4 Generator (AVAssetWriter)
+
+private final class HLSFragmentCollector: NSObject, AVAssetWriterDelegate {
+    private let lock = NSLock()
+    private(set) var initSegment = Data()
+    private(set) var mediaSegments: [Data] = []
+
+    func assetWriter(
+        _ writer: AVAssetWriter,
+        didOutputSegmentData segmentData: Data,
+        segmentType: AVAssetSegmentType,
+        segmentReport: AVAssetSegmentReport?
+    ) {
+        lock.lock()
+        switch segmentType {
+        case .initialization:
+            initSegment = segmentData
+        case .separable:
+            mediaSegments.append(segmentData)
+        @unknown default:
+            break
+        }
+        lock.unlock()
+    }
+}
 
 private enum TestMediaFactory {
+    static func generateHLSFMP4Segments(durationSeconds: Double = 2.4, fps: Int32 = 15) throws -> (initSegment: Data, mediaSegments: [Data]) {
+        let width = 128
+        let height = 128
+        let collector = HLSFragmentCollector()
+        let contentType = UTType(AVFileType.mp4.rawValue) ?? .mpeg4Movie
+        let writer = AVAssetWriter(contentType: contentType)
+        writer.outputFileTypeProfile = .mpeg4AppleHLS
+        writer.preferredOutputSegmentInterval = CMTime(seconds: 1.0, preferredTimescale: 600)
+        writer.initialSegmentStartTime = .zero
+        writer.delegate = collector
+
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoMaxKeyFrameIntervalKey: Int(fps),
+                AVVideoMaxKeyFrameIntervalDurationKey: 1.0
+            ]
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        input.expectsMediaDataInRealTime = false
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: attrs)
+        XCTAssertTrue(writer.canAdd(input), "HLS AVAssetWriter cannot add video input")
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting(), "HLS AVAssetWriter startWriting failed: \(writer.error?.localizedDescription ?? "unknown")")
+        writer.startSession(atSourceTime: .zero)
+
+        let totalFrames = Int(durationSeconds * Double(fps))
+        for frame in 0..<totalFrames {
+            while !input.isReadyForMoreMediaData {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            var pbOpt: CVPixelBuffer?
+            if let pool = adaptor.pixelBufferPool {
+                CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pbOpt)
+            } else {
+                CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pbOpt)
+            }
+            guard let pb = pbOpt else {
+                throw NSError(domain: "TestMediaFactory", code: -10, userInfo: [NSLocalizedDescriptionKey: "Failed to create HLS CVPixelBuffer"])
+            }
+            CVPixelBufferLockBaseAddress(pb, [])
+            if let base = CVPixelBufferGetBaseAddress(pb) {
+                let bytesPerRow = CVPixelBufferGetBytesPerRow(pb)
+                memset(base, Int32((frame * 13) % 255), bytesPerRow * height)
+            }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+
+            let pts = CMTime(value: CMTimeValue(frame), timescale: fps)
+            XCTAssertTrue(adaptor.append(pb, withPresentationTime: pts), "Failed appending HLS frame \(frame)")
+        }
+
+        input.markAsFinished()
+        let finishSem = DispatchSemaphore(value: 0)
+        writer.finishWriting {
+            finishSem.signal()
+        }
+        _ = finishSem.wait(timeout: .now() + 10)
+        if writer.status != .completed {
+            throw writer.error ?? NSError(domain: "TestMediaFactory", code: -11, userInfo: [NSLocalizedDescriptionKey: "HLS AVAssetWriter status \(writer.status.rawValue)"])
+        }
+        guard !collector.initSegment.isEmpty, !collector.mediaSegments.isEmpty else {
+            throw NSError(domain: "TestMediaFactory", code: -12, userInfo: [NSLocalizedDescriptionKey: "HLS segments empty"])
+        }
+        return (collector.initSegment, collector.mediaSegments)
+    }
     static func generateTestMP4Data(durationSeconds: Double = 2.0, fps: Int32 = 15) throws -> Data {
         let outURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("test_media_\(UUID().uuidString).mp4")
@@ -803,5 +915,326 @@ final class SuperAppPlaybackStressTests: XCTestCase {
 
         FilmIzleModule.shutdown()
         XCTAssertFalse(LocalProxyServer.shared.isRunning)
+    }
+
+    // MARK: Helper — Stage DDiziBOX-Style HLS + Subtitle + Strict Header/Cookie Upstream & Verify PlayerViewModel
+    private func stageHLSStreamOnUpstream(
+        prefix: String,
+        referer: String,
+        cookie: String,
+        includeSubtitle: Bool,
+        fmp4: (initSegment: Data, mediaSegments: [Data])
+    ) -> (masterPlaylist: String, baseURL: String, tracks: [[String: Any]]) {
+        let baseURL = "http://127.0.0.1:\(upstream.port)"
+        let segAuthHeaders = ["referer": referer, "cookie": cookie]
+
+        upstream.setRoute(
+            "/\(prefix)_init.mp4",
+            contentType: "video/mp4",
+            data: fmp4.initSegment,
+            requiredHeaders: segAuthHeaders
+        )
+        var variantLines = [
+            "#EXTM3U",
+            "#EXT-X-VERSION:7",
+            "#EXT-X-TARGETDURATION:2",
+            "#EXT-X-MEDIA-SEQUENCE:0",
+            "#EXT-X-PLAYLIST-TYPE:VOD",
+            "#EXT-X-MAP:URI=\"/\(prefix)_init.mp4\""
+        ]
+        for (idx, segData) in fmp4.mediaSegments.enumerated() {
+            let segPath = "/\(prefix)_seg\(idx).m4s"
+            upstream.setRoute(
+                segPath,
+                contentType: "video/iso.segment",
+                data: segData,
+                requiredHeaders: segAuthHeaders
+            )
+            variantLines.append("#EXTINF:1.000,")
+            variantLines.append(segPath)
+        }
+        variantLines.append("#EXT-X-ENDLIST")
+        let variantText = variantLines.joined(separator: "\n") + "\n"
+        upstream.setRoute(
+            "/\(prefix)_variant.m3u8",
+            contentType: "application/vnd.apple.mpegurl",
+            data: Data(variantText.utf8),
+            requiredHeaders: ["referer": referer]
+        )
+
+        var tracks: [[String: Any]] = []
+        if includeSubtitle {
+            let srtText = "1\n00:00:00,100 --> 00:00:02,000\n<font color=\"#ffff00\">Merhaba DDiziBOX</font>\n\n"
+            upstream.setRoute(
+                "/\(prefix)_sub.srt",
+                contentType: "application/x-subrip",
+                data: Data(srtText.utf8),
+                requiredHeaders: ["referer": referer]
+            )
+            tracks.append([
+                "url": "\(baseURL)/\(prefix)_sub.srt",
+                "label": "Türkçe Altyazı",
+                "lang": "tr",
+                "default": true
+            ])
+        }
+
+        let master = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=2800000,AVERAGE-BANDWIDTH=2400000,RESOLUTION=1280x720
+        /\(prefix)_variant.m3u8
+        """
+        return (master, "\(baseURL)/\(prefix)_master.m3u8", tracks)
+    }
+
+    private func verifyPlayerViewModelAdvances(vm: PlayerViewModel, stream: MovieStreamResult, label: String) {
+        vm.player.isMuted = true
+        vm.load(stream: stream, meta: ["title": stream.title, "watch_key": stream.watchKey], hasNext: false)
+
+        let advanceExp = expectation(description: "\(label): readyToPlay & currentTime > 0.2s & isBuffering == false")
+        var fulfilled = false
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.05, repeating: 0.05)
+        timer.setEventHandler {
+            if let err = vm.errorMessage {
+                if !fulfilled {
+                    fulfilled = true
+                    XCTFail("\(label): PlayerViewModel failed with error: \(err)")
+                    advanceExp.fulfill()
+                }
+                return
+            }
+            let statusOK = (vm.player.currentItem?.status == .readyToPlay)
+            let timeOK = CMTimeGetSeconds(vm.player.currentTime()) > 0.2
+            if statusOK && timeOK && !vm.isBuffering && !fulfilled {
+                fulfilled = true
+                advanceExp.fulfill()
+            }
+        }
+        timer.resume()
+        wait(for: [advanceExp], timeout: 14)
+        timer.cancel()
+
+        XCTAssertNil(vm.errorMessage, "\(label): errorMessage must be nil")
+        XCTAssertFalse(vm.isBuffering, "\(label): loading overlay (isBuffering) must clear once playing")
+        XCTAssertEqual(vm.player.currentItem?.status, .readyToPlay, "\(label): AVPlayerItem must be readyToPlay")
+        XCTAssertGreaterThan(CMTimeGetSeconds(vm.player.currentTime()), 0.2, "\(label): currentTime must advance > 0.2s")
+    }
+
+    // MARK: Test 12 — Cold-Start First-Click DDiziBOX Proxy + Subtitle + Referer/Cookie Playback
+    func test12_ColdStartFirstClickDDiziBOXProxySubtitleHeaderPlayback() throws {
+        let proxy = LocalProxyServer.shared
+        // Force 100% cold start: proxy completely shut down, port 0, tmp cleared, no prior warm source
+        FilmIzleModule.shutdown()
+        proxy.shutdownAndCleanup()
+        proxy.allowLoopbackUpstream = true
+        XCTAssertFalse(proxy.isRunning, "Cold start precondition: proxy must be completely stopped")
+        XCTAssertEqual(proxy.port, 0, "Cold start precondition: proxy port must be 0")
+
+        let fmp4 = try TestMediaFactory.generateHLSFMP4Segments(durationSeconds: 2.4, fps: 15)
+        let ddReferer = "https://pilavyerplay.top/assets/js/s.php?s=cold_ddizibox"
+        let ddCookie = "dd_session=cold_first_click_ok"
+        let staged = stageHLSStreamOnUpstream(
+            prefix: "cold_dd",
+            referer: ddReferer,
+            cookie: ddCookie,
+            includeSubtitle: true,
+            fmp4: fmp4
+        )
+
+        // Build DDiziBOX bundle while proxy was initially cold
+        let extractor = StreamExtractor()
+        let stream = try extractor.buildHLSBundle(
+            validMaster: staged.masterPlaylist,
+            masterBaseURL: staged.baseURL,
+            embedReferer: ddReferer,
+            cookieHeader: ddCookie,
+            slug: "dizi_gibi_sezon-1_bolum-1",
+            title: "Gibi 1. Sezon 1. Bölüm",
+            sourceLabel: "DDiziBOX",
+            initialTracks: staged.tracks,
+            pageURLString: "https://ddizibox.live/dizi/gibi/sezon-1/bolum-1",
+            proxy: proxy,
+            forceProxy: true
+        )
+
+        XCTAssertTrue(proxy.isRunning, "Cold start: buildHLSBundle must bring LocalProxyServer to running state")
+        XCTAssertGreaterThan(proxy.port, 0, "Cold start: LocalProxyServer port must be bound")
+        XCTAssertTrue(proxy.hasUpstreamAuth(for: stream.sessionID), "Session referer/cookie must be atomically registered")
+        XCTAssertEqual(stream.subtitleCount, 1, "DDiziBOX '1 altyazı' SRT->WebVTT track must be bundled")
+
+        // Simulate exact SourcePickerSheet -> sheet dismissal -> first CinemaPlayerView presentation flow
+        let coordinator = PlaybackCoordinator()
+        let probed = ProbedSource(
+            url: "https://ddizibox.live/dizi/gibi/sezon-1/bolum-1",
+            source: "DDiziBOX",
+            resolution: stream.resolutionLabel,
+            width: 1280,
+            height: 720,
+            bitrateKbps: 2400,
+            subtitles: stream.subtitleCount,
+            healthy: true,
+            error: "",
+            streamResult: stream
+        )
+        coordinator.registerProbedSources([probed])
+        coordinator.play(
+            urls: [probed.url, "https://dizipalorjinal35.com/bolumler/gibi-s1b1"],
+            title: stream.title,
+            meta: ["title": stream.title, "watch_key": stream.watchKey]
+        )
+        XCTAssertNotNil(coordinator.sourceRequest, "Multi-source play must open SourcePickerSheet")
+        XCTAssertNil(coordinator.activePlayback, "Player must not collide before source is picked")
+
+        coordinator.selectFromSourcePicker(probed, meta: ["title": stream.title, "watch_key": stream.watchKey], hasNext: false, onNext: nil)
+        XCTAssertNil(coordinator.sourceRequest, "Picking source must dismiss sheet first")
+        XCTAssertNil(coordinator.activePlayback, "fullScreenCover must wait for sheet onDismiss to avoid UIKit collision")
+
+        coordinator.handleSourceSheetDismissed()
+        let active = try XCTUnwrap(coordinator.activePlayback, "activePlayback must be presented right after sheet dismissal")
+
+        let vm = PlayerViewModel()
+        verifyPlayerViewModelAdvances(vm: vm, stream: active.stream, label: "Test12-ColdStartFirstClick")
+        vm.stop()
+        XCTAssertFalse(vm.isBuffering, "After stop(), isBuffering must be false")
+    }
+
+    // MARK: Test 13 — Source A -> Close -> Source B -> Close -> Source A Cycle + DoH/Gzip & 4-Source Merge
+    func test13_SourceSwitchingCycleAndDoHFourSourceCatalogMerge() throws {
+        let proxy = LocalProxyServer.shared
+        proxy.shutdownAndCleanup()
+        proxy.allowLoopbackUpstream = true
+
+        // Part 1: Source A (DDiziBOX + subtitle) -> Close -> Source B (DiziPAL Orj) -> Close -> Source A again
+        let fmp4 = try TestMediaFactory.generateHLSFMP4Segments(durationSeconds: 2.4, fps: 15)
+        let stagedA = stageHLSStreamOnUpstream(
+            prefix: "switch_a",
+            referer: "https://pilavyerplay.top/assets/js/s.php?s=srcA",
+            cookie: "auth_a=111",
+            includeSubtitle: true,
+            fmp4: fmp4
+        )
+        let stagedB = stageHLSStreamOnUpstream(
+            prefix: "switch_b",
+            referer: "https://streamcorecdn.com/dizi/115678/1/1",
+            cookie: "auth_b=222",
+            includeSubtitle: false,
+            fmp4: fmp4
+        )
+
+        let extractor = StreamExtractor()
+        let streamA = try extractor.buildHLSBundle(
+            validMaster: stagedA.masterPlaylist,
+            masterBaseURL: stagedA.baseURL,
+            embedReferer: "https://pilavyerplay.top/assets/js/s.php?s=srcA",
+            cookieHeader: "auth_a=111",
+            slug: "gibi_a",
+            title: "Gibi A",
+            sourceLabel: "DDiziBOX",
+            initialTracks: stagedA.tracks,
+            pageURLString: "https://ddizibox.live/dizi/gibi/sezon-1/bolum-1",
+            proxy: proxy,
+            forceProxy: true
+        )
+        let streamB = try extractor.buildHLSBundle(
+            validMaster: stagedB.masterPlaylist,
+            masterBaseURL: stagedB.baseURL,
+            embedReferer: "https://streamcorecdn.com/dizi/115678/1/1",
+            cookieHeader: "auth_b=222",
+            slug: "gibi_b",
+            title: "Gibi B",
+            sourceLabel: "DiziPAL Orj",
+            initialTracks: stagedB.tracks,
+            pageURLString: "https://dizipalorjinal35.com/bolumler/gibi-s1b1",
+            proxy: proxy,
+            forceProxy: true
+        )
+
+        let probedA = ProbedSource(
+            url: "https://ddizibox.live/dizi/gibi/sezon-1/bolum-1",
+            source: "DDiziBOX", resolution: "1280×720", width: 1280, height: 720,
+            bitrateKbps: 2800, subtitles: 1, healthy: true, error: "", streamResult: streamA
+        )
+        let probedB = ProbedSource(
+            url: "https://dizipalorjinal35.com/bolumler/gibi-s1b1",
+            source: "DiziPAL Orj", resolution: "1280×720", width: 1280, height: 720,
+            bitrateKbps: 2000, subtitles: 0, healthy: true, error: "", streamResult: streamB
+        )
+
+        let coordinator = PlaybackCoordinator()
+        coordinator.registerProbedSources([probedA, probedB])
+
+        for (stepIdx, target) in [(1, probedA), (2, probedB), (3, probedA)] {
+            coordinator.launchPreProbed(target, meta: ["title": target.source], hasNext: false, onNext: nil)
+            let active = try XCTUnwrap(coordinator.activePlayback, "Step \(stepIdx) (\(target.source)) must activate")
+            let vm = PlayerViewModel()
+            verifyPlayerViewModelAdvances(vm: vm, stream: active.stream, label: "Test13-Step\(stepIdx)-\(target.source)")
+            vm.stop()
+            coordinator.activePlayback = nil
+            XCTAssertFalse(vm.isBuffering, "Step \(stepIdx): closing player must not leave isBuffering true")
+        }
+
+        // Part 2: DoH chunked + deflate HTTP parser & 4-source Catalog/Episode merging (Dizi.life + DDiziBOX + DiziPAL Orj + HDFilmKedisi)
+        let plainBody = Data("<html><body><h1>Gibi</h1><a href=\"/dizi/gibi/sezon/1/bolum/1\">1. Bölüm</a></body></html>".utf8)
+        let deflated = Data(referencing: try (plainBody as NSData).compressed(using: .zlib))
+        let hexLen = String(deflated.count, radix: 16)
+        var rawHTTP = Data("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nContent-Encoding: deflate\r\nSet-Cookie: cf_test=1; Path=/\r\n\r\n\(hexLen)\r\n".utf8)
+        rawHTTP.append(deflated)
+        rawHTTP.append(Data("\r\n0\r\n\r\n".utf8))
+
+        let parsedResp = try XCTUnwrap(DoHHTTPClient.shared.parseRawHTTPResponse(rawHTTP, requestMethod: "GET"))
+        XCTAssertEqual(parsedResp.statusCode, 200)
+        XCTAssertEqual(parsedResp.body, plainBody, "DoH HTTP parser must decode chunked + compressed payload")
+        XCTAssertTrue((parsedResp.headers["set-cookie"] ?? "").contains("cf_test=1"))
+
+        let catalog = CatalogService.shared
+        let dlCards = catalog.parseCards(
+            #"<a href="https://dizi91.life/dizi/gibi"><img src="/g.jpg" alt="Gibi"><span>Gibi Dizi 2021 · star 8.6 chevron_right</span></a>"#,
+            domainURL: "https://dizi91.life/",
+            searchOnly: true
+        )
+        let ddCards = catalog.parseCards(
+            #"<a href="https://ddizibox.live/dizi/gibi"><img src="/g2.jpg" alt="Gibi Dizi izle"><span>Dizi HD 8.6 Gibi 2021</span></a>"#,
+            domainURL: "https://ddizibox.live/",
+            searchOnly: false
+        )
+        let dpoCards: [[String: Any]] = [[
+            "title": "Gibi",
+            "url": "https://dizipalorjinal35.com/diziler/gibi",
+            "poster": "https://dizipalorjinal35.com/p.webp",
+            "kind": "dizi",
+            "meta": "2021 · DiziPAL Orj"
+        ]]
+        let mergedSeries = catalog.mergeCatalogItems(dlCards + ddCards + dpoCards)
+        XCTAssertEqual(mergedSeries.count, 1, "Dizi.life, DDiziBOX, and DiziPAL Orj must merge into a single Gibi card")
+        XCTAssertEqual(Set(mergedSeries[0].sources), Set(["Dizi.life", "DDiziBOX", "DiziPAL Orj"]))
+
+        let dlSeries = try XCTUnwrap(catalog.parseSeriesHTML(
+            String(data: plainBody, encoding: .utf8) ?? "",
+            seriesURL: "https://dizi91.life/dizi/gibi"
+        ))
+        let ddSeries = try XCTUnwrap(catalog.parseSeriesHTML(
+            #"<h1>Gibi</h1><a href="/dizi/gibi/sezon-1/bolum-1">1. Sezon 1. Bölüm Kokariç 1 Oca 2021</a>"#,
+            seriesURL: "https://ddizibox.live/dizi/gibi"
+        ))
+        let dpoSeries = try XCTUnwrap(catalog.parseSeriesHTML(
+            #"<h1>Gibi</h1><a href="/bolumler/gibi-s1b1">1. Bölüm</a>"#,
+            seriesURL: "https://dizipalorjinal35.com/diziler/gibi"
+        ))
+        let mergedDetail = try XCTUnwrap(catalog.mergeSeriesDetails([dlSeries, ddSeries, dpoSeries], primaryURL: "https://dizi91.life/dizi/gibi"))
+        let ep1 = try XCTUnwrap(mergedDetail.seasons[1]?.first)
+        XCTAssertEqual(ep1.urls.count, 3, "Episode 1 must contain Dizi.life, DDiziBOX, and DiziPAL Orj URLs")
+        XCTAssertTrue(ep1.urls.contains("https://dizi91.life/dizi/gibi/sezon/1/bolum/1"))
+        XCTAssertTrue(ep1.urls.contains("https://ddizibox.live/dizi/gibi/sezon-1/bolum-1"))
+        XCTAssertTrue(ep1.urls.contains("https://dizipalorjinal35.com/bolumler/gibi-s1b1"))
+
+        // Verify all 4 movie sources (HDFilmKedisi + Dizi.life + DDiziBOX + DiziPAL Orj) merge cleanly even with '&' vs 've'
+        let hfkMovie = catalog.parseHFKCards(#"<a href="/film/deadpool-wolverine"><img src="/dw.jpg" alt="Deadpool &amp; Wolverine"><span>2024</span></a>"#)
+        let dlMovie = catalog.parseCards(#"<a href="/film/deadpool-wolverine"><img src="/dw.jpg" alt="Deadpool &amp; Wolverine"><span>chevron_right</span></a>"#, domainURL: "https://dizi91.life/", searchOnly: true)
+        let ddMovie = catalog.parseCards(#"<a href="/film/deadpool-ve-wolverine"><img src="/dw.jpg" alt="Deadpool ve Wolverine Film izle"><span>2024</span></a>"#, domainURL: "https://ddizibox.live/", searchOnly: false)
+        let dpoMovie: [[String: Any]] = [["title": "Deadpool & Wolverine (2024)", "url": "https://dizipalorjinal35.com/filmler/deadpool-wolverine", "poster": "", "kind": "film", "meta": "DiziPAL Orj"]]
+        let mergedMovies = catalog.mergeCatalogItems(hfkMovie + dlMovie + ddMovie + dpoMovie)
+        XCTAssertEqual(mergedMovies.count, 1, "All 4 movie sources must merge into 1 card")
+        XCTAssertEqual(Set(mergedMovies[0].sources), Set(["HDFilmKedisi", "Dizi.life", "DDiziBOX", "DiziPAL Orj"]))
     }
 }

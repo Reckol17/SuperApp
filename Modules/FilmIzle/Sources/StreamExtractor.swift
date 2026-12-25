@@ -12,6 +12,7 @@ struct MovieStreamResult: Identifiable {
     let watchKey: String
     let resumeSeconds: Int
     let comparedCount: Int
+    var declaredBitrateKbps: Int = 0
 }
 
 struct ProbedSource: Identifiable {
@@ -70,6 +71,12 @@ final class StreamExtractor {
         return URL(string: hfkBaseURL + "/" + uri)
     }
 
+    private func storeDoHCookies(from resp: DoHHTTPClient.Response) {
+        guard let sc = resp.headers["set-cookie"], !sc.isEmpty else { return }
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": sc], for: resp.finalURL)
+        for c in cookies { cookieStorage.setCookie(c) }
+    }
+
     private func syncGet(url: URL, referer: String, retries: Int = 1, extraHeaders: [String: String] = [:]) throws -> (Data, String) {
         let host = url.host?.lowercased() ?? ""
         var headers: [String: String] = [
@@ -89,17 +96,15 @@ final class StreamExtractor {
         for attempt in 0...retries {
             if useDoHFirst {
                 if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "GET", headers: headers, timeout: 12) {
+                    storeDoHCookies(from: resp)
                     if resp.statusCode >= 500 && attempt < retries {
-                        Thread.sleep(forTimeInterval: 0.4); continue
+                        Thread.sleep(forTimeInterval: 0.35); continue
                     }
                     guard (200...299).contains(resp.statusCode) else {
                         throw ExtractionError("HTTP \(resp.statusCode) hatası (\(host)).")
                     }
                     return (resp.data, resp.headers["content-type"] ?? "")
                 }
-                lastError = ExtractionError("Bağlantı zaman aşımına uğradı (\(host)).")
-                if attempt < retries { Thread.sleep(forTimeInterval: 0.4); continue }
-                throw lastError!
             }
 
             var req = URLRequest(url: url)
@@ -126,24 +131,31 @@ final class StreamExtractor {
                 lastError = ExtractionError("Bağlantı hatası (\(host)): \(err.localizedDescription)")
             }
 
-            if directNetErr && url.scheme?.lowercased() == "https" {
+            if directNetErr && !useDoHFirst && url.scheme?.lowercased() == "https" {
+                DoHHTTPClient.shared.markNeedsDoH(host)
                 if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "GET", headers: headers, timeout: 12) {
+                    storeDoHCookies(from: resp)
                     if (200...299).contains(resp.statusCode) {
                         return (resp.data, resp.headers["content-type"] ?? "")
                     }
                     lastError = ExtractionError("HTTP \(resp.statusCode) hatası (\(host)).")
                 }
-                if attempt < retries { Thread.sleep(forTimeInterval: 0.4); continue }
+                if attempt < retries { Thread.sleep(forTimeInterval: 0.35); continue }
                 throw lastError!
+            }
+
+            if directNetErr {
+                if attempt < retries { Thread.sleep(forTimeInterval: 0.35); continue }
+                throw lastError ?? ExtractionError("Bağlantı zaman aşımına uğradı (\(host)).")
             }
 
             guard let http = outResp, let data = outData else {
                 lastError = ExtractionError("Sunucudan yanıt alınamadı (\(host)).")
-                if attempt < retries { Thread.sleep(forTimeInterval: 0.4); continue }
+                if attempt < retries { Thread.sleep(forTimeInterval: 0.35); continue }
                 throw lastError!
             }
             if http.statusCode >= 500 && attempt < retries {
-                Thread.sleep(forTimeInterval: 0.4); continue
+                Thread.sleep(forTimeInterval: 0.35); continue
             }
             guard (200...299).contains(http.statusCode) else {
                 throw ExtractionError("HTTP \(http.statusCode) hatası (\(host)).")
@@ -165,13 +177,15 @@ final class StreamExtractor {
         let ck = cookieHeaderForHDFilmKedisi()
         if !ck.isEmpty { headers["Cookie"] = ck }
 
-        if url.scheme?.lowercased() == "https" && DoHHTTPClient.shared.shouldUseDoHFirst(for: host) {
-            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "POST", headers: headers, body: bodyData, timeout: 15),
-               (200...299).contains(resp.statusCode),
-               let obj = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] {
-                return obj
+        let triedDoHFirst = (url.scheme?.lowercased() == "https" && DoHHTTPClient.shared.shouldUseDoHFirst(for: host))
+        if triedDoHFirst {
+            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "POST", headers: headers, body: bodyData, timeout: 15) {
+                storeDoHCookies(from: resp)
+                if (200...299).contains(resp.statusCode),
+                   let obj = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] {
+                    return obj
+                }
             }
-            throw ExtractionError("Oynatma API yanıtı okunamadı (\(host)).")
         }
 
         var req = URLRequest(url: url)
@@ -188,13 +202,16 @@ final class StreamExtractor {
             sem.signal()
         }
         task.resume()
-        let timedOut = (sem.wait(timeout: .now() + 18) == .timedOut)
+        let timedOut = (sem.wait(timeout: .now() + 15) == .timedOut)
         if timedOut { task.cancel() }
-        if (timedOut || outErr != nil) && url.scheme?.lowercased() == "https" {
-            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "POST", headers: headers, body: bodyData, timeout: 15),
-               (200...299).contains(resp.statusCode),
-               let obj = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] {
-                return obj
+        if (timedOut || outErr != nil) && !triedDoHFirst && url.scheme?.lowercased() == "https" {
+            DoHHTTPClient.shared.markNeedsDoH(host)
+            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "POST", headers: headers, body: bodyData, timeout: 15) {
+                storeDoHCookies(from: resp)
+                if (200...299).contains(resp.statusCode),
+                   let obj = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] {
+                    return obj
+                }
             }
         }
         if timedOut { throw ExtractionError("Oynatma API zaman aşımına uğradı.") }
@@ -221,13 +238,15 @@ final class StreamExtractor {
         }.joined(separator: "&")
         let bodyData = bodyStr.data(using: .utf8)
 
-        if url.scheme?.lowercased() == "https" && DoHHTTPClient.shared.shouldUseDoHFirst(for: host) {
-            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "POST", headers: headers, body: bodyData, timeout: 15),
-               (200...299).contains(resp.statusCode),
-               let json = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] {
-                return json
+        let triedDoHFirst = (url.scheme?.lowercased() == "https" && DoHHTTPClient.shared.shouldUseDoHFirst(for: host))
+        if triedDoHFirst {
+            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "POST", headers: headers, body: bodyData, timeout: 15) {
+                storeDoHCookies(from: resp)
+                if (200...299).contains(resp.statusCode),
+                   let json = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] {
+                    return json
+                }
             }
-            throw ExtractionError("Form yanıtı okunamadı (\(host)).")
         }
 
         var req = URLRequest(url: url)
@@ -246,11 +265,14 @@ final class StreamExtractor {
         task.resume()
         let timedOut = (sem.wait(timeout: .now() + 15) == .timedOut)
         if timedOut { task.cancel() }
-        if (timedOut || outErr != nil) && url.scheme?.lowercased() == "https" {
-            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "POST", headers: headers, body: bodyData, timeout: 15),
-               (200...299).contains(resp.statusCode),
-               let json = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] {
-                return json
+        if (timedOut || outErr != nil) && !triedDoHFirst && url.scheme?.lowercased() == "https" {
+            DoHHTTPClient.shared.markNeedsDoH(host)
+            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "POST", headers: headers, body: bodyData, timeout: 15) {
+                storeDoHCookies(from: resp)
+                if (200...299).contains(resp.statusCode),
+                   let json = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] {
+                    return json
+                }
             }
         }
         if timedOut { throw ExtractionError("POST zaman aşımına uğradı.") }
@@ -380,16 +402,16 @@ final class StreamExtractor {
                 sem.signal()
             }
             task.resume()
-            if sem.wait(timeout: .now() + 10) == .timedOut { task.cancel() }
+            if sem.wait(timeout: .now() + 14) == .timedOut { task.cancel() }
             if ok { return true }
             if attempt == 0 { Thread.sleep(forTimeInterval: 0.25) }
         }
         return false
     }
 
-    private func measureBundleBitrateKbps(sessionID: String, proxy: LocalProxyServer) -> Int {
+    private func measureBundleBitrateKbps(sessionID: String, proxy: LocalProxyServer, declaredKbps: Int = 0) -> Int {
         let vFile = proxy.rootDir.appendingPathComponent(sessionID, isDirectory: true).appendingPathComponent("video.m3u8")
-        guard let text = try? String(contentsOf: vFile, encoding: .utf8) else { return 0 }
+        guard let text = try? String(contentsOf: vFile, encoding: .utf8) else { return declaredKbps }
         let lines = text.components(separatedBy: CharacterSet.newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         var segs: [(Double, String)] = []
         for i in 0..<lines.count {
@@ -399,38 +421,49 @@ final class StreamExtractor {
                 }
             }
         }
-        guard !segs.isEmpty else { return 0 }
+        guard !segs.isEmpty else { return declaredKbps }
         let (dur, segStr) = segs[min(10, segs.count / 4)]
-        guard let segURL = URL(string: segStr) else { return 0 }
+        guard let segURL = URL(string: segStr) else { return declaredKbps }
 
         var req = URLRequest(url: segURL)
         req.httpMethod = "HEAD"
         req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
         let sem = DispatchSemaphore(value: 0)
         var kbps = 0
-        session.dataTask(with: req) { _, resp, _ in
+        let headTask = session.dataTask(with: req) { _, resp, _ in
             if let http = resp as? HTTPURLResponse,
                let clStr = http.value(forHTTPHeaderField: "Content-Length"),
                let cl = Double(clStr), cl > 0 {
                 kbps = Int((cl * 8.0) / dur / 1000.0)
             }
             sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 5)
+        }
+        headTask.resume()
+        if sem.wait(timeout: .now() + 3.0) == .timedOut { headTask.cancel() }
         if kbps > 0 { return kbps }
+
+        if declaredKbps > 0 && declaredKbps <= 25_000 {
+            return declaredKbps
+        }
 
         var getReq = URLRequest(url: segURL)
         getReq.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
+        getReq.setValue("bytes=0-262143", forHTTPHeaderField: "Range")
         let getSem = DispatchSemaphore(value: 0)
-        let getTask = session.dataTask(with: getReq) { data, _, _ in
-            if let d = data, !d.isEmpty {
+        let getTask = session.dataTask(with: getReq) { data, resp, _ in
+            if let http = resp as? HTTPURLResponse,
+               let cr = http.value(forHTTPHeaderField: "Content-Range"),
+               let totalStr = firstRegexMatch("/(\\d+)$", in: cr),
+               let totalBytes = Double(totalStr), totalBytes > 0 {
+                kbps = Int((totalBytes * 8.0) / dur / 1000.0)
+            } else if let d = data, !d.isEmpty {
                 kbps = Int((Double(d.count) * 8.0) / dur / 1000.0)
             }
             getSem.signal()
         }
         getTask.resume()
-        if getSem.wait(timeout: .now() + 7) == .timedOut { getTask.cancel() }
-        return kbps
+        if getSem.wait(timeout: .now() + 3.5) == .timedOut { getTask.cancel() }
+        return kbps > 0 ? kbps : declaredKbps
     }
 
     func listStreamSources(urls: [String], proxy: LocalProxyServer) -> [ProbedSource] {
@@ -461,7 +494,7 @@ final class StreamExtractor {
                 do {
                     let res = try self.extractMovie(pageURLString: u, proxy: proxy)
                     let healthy = self.verifyFirstSegment(sessionID: res.sessionID, proxy: proxy)
-                    let kbps = healthy ? self.measureBundleBitrateKbps(sessionID: res.sessionID, proxy: proxy) : 0
+                    let kbps = healthy ? self.measureBundleBitrateKbps(sessionID: res.sessionID, proxy: proxy, declaredKbps: res.declaredBitrateKbps) : 0
                     let parts = res.resolutionLabel.components(separatedBy: "×")
                     let w = parts.count == 2 ? (Int(parts[0]) ?? 0) : 0
                     let h = parts.count == 2 ? (Int(parts[1]) ?? 0) : 0
@@ -497,7 +530,27 @@ final class StreamExtractor {
                 lock.lock(); items.append(entry); lock.unlock()
             }
         }
-        _ = grp.wait(timeout: .now() + 20)
+        _ = grp.wait(timeout: .now() + 22)
+
+        lock.lock()
+        var snapshot = items
+        lock.unlock()
+
+        let finishedURLs = Set(snapshot.map(\.url))
+        for u in clean where !finishedURLs.contains(u) {
+            snapshot.append(ProbedSource(
+                url: u,
+                source: sourceName(u),
+                resolution: "-",
+                width: 0,
+                height: 0,
+                bitrateKbps: 0,
+                subtitles: 0,
+                healthy: false,
+                error: "Kaynak yanıt süresi aşıldı",
+                streamResult: nil
+            ))
+        }
 
         func score(_ r: ProbedSource) -> Double {
             guard r.healthy else { return 0 }
@@ -508,7 +561,7 @@ final class StreamExtractor {
             return kbps * (1.0 + 0.35 * min(pixels / (1920.0 * 1080.0), 1.0) * bpp)
         }
 
-        return items.sorted { a, b in
+        return snapshot.sorted { a, b in
             if a.healthy != b.healthy { return a.healthy }
             let sa = score(a), sb = score(b)
             if sa != sb { return sa > sb }
@@ -1008,7 +1061,7 @@ final class StreamExtractor {
         )
     }
 
-    private func buildHLSBundle(
+    func buildHLSBundle(
         validMaster: String,
         masterBaseURL: String,
         embedReferer: String,
@@ -1021,6 +1074,9 @@ final class StreamExtractor {
         proxy: LocalProxyServer,
         forceProxy: Bool
     ) throws -> MovieStreamResult {
+        guard proxy.ensureRunning() else {
+            throw ExtractionError("Yerel akış sunucusu başlatılamadı.")
+        }
         let sessionID = "\(slugifyTurkish(slug))_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(6))"
         proxy.setUpstreamAuth(sessionID: sessionID, cookieHeader: cookieHeader, referer: embedReferer)
         let sessionDir = proxy.rootDir.appendingPathComponent(sessionID, isDirectory: true)
@@ -1074,21 +1130,30 @@ final class StreamExtractor {
 
         var streamInf = "#EXT-X-STREAM-INF:BANDWIDTH=6000000"
         var bestW = 0, bestH = 0
+        var declaredKbps = 0
+        let finalVideoPlaylist: String
 
         if variants.isEmpty {
             guard validMaster.contains("#EXTINF:") else { throw ExtractionError("Video kalitesi bulunamadı.") }
             let (rewrittenVideo, vFMP4) = rewritePlaylistSegments(validMaster, proxy: proxy, baseURL: masterBaseURL, forceProxy: forceProxy, sessionID: sessionID)
             usesFMP4 = usesFMP4 || vFMP4
+            finalVideoPlaylist = rewrittenVideo
             try rewrittenVideo.write(to: sessionDir.appendingPathComponent("video.m3u8"), atomically: true, encoding: .utf8)
         } else {
             let allowed = variants.filter { ($0.width == 0 && $0.height == 0) || ($0.width <= kMaxWidth && $0.height <= kMaxHeight) }
             let pool = allowed.isEmpty ? variants : allowed
             let best = pool.sorted { ($0.width * $0.height, $0.height) > ($1.width * $1.height, $1.height) }[0]
             bestW = best.width; bestH = best.height
+            if let avgStr = firstRegexMatch("AVERAGE-BANDWIDTH=(\\d+)", in: best.inf), let avgBps = Int(avgStr), avgBps > 0, avgBps <= 25_000_000 {
+                declaredKbps = avgBps / 1000
+            } else if let bwStr = firstRegexMatch("(?:^|,)BANDWIDTH=(\\d+)", in: best.inf), let bwBps = Int(bwStr), bwBps > 0, bwBps <= 25_000_000 {
+                declaredKbps = bwBps / 1000
+            }
             guard let bestVideoURL = absURL(best.uri, baseURL: masterBaseURL) else { throw ExtractionError("Video akış adresi geçersiz.") }
             let (vData, _) = try syncGet(url: bestVideoURL, referer: embedReferer)
             let (rewrittenVideo, vFMP4) = rewritePlaylistSegments(String(data: vData, encoding: .utf8) ?? "", proxy: proxy, baseURL: bestVideoURL.absoluteString, forceProxy: forceProxy, sessionID: sessionID)
             usesFMP4 = usesFMP4 || vFMP4
+            finalVideoPlaylist = rewrittenVideo
             try rewrittenVideo.write(to: sessionDir.appendingPathComponent("video.m3u8"), atomically: true, encoding: .utf8)
             streamInf = best.inf
             if let bwRegex = try? NSRegularExpression(pattern: "BANDWIDTH=\\d+") {
@@ -1099,6 +1164,15 @@ final class StreamExtractor {
             }
         }
 
+        let videoMediaSeq = Int(firstRegexMatch("#EXT-X-MEDIA-SEQUENCE:(\\d+)", in: finalVideoPlaylist) ?? "") ?? 0
+        var totalVideoSeconds = 0.0
+        for m in allRegexMatches("#EXTINF:([\\d.]+)", in: finalVideoPlaylist) {
+            if let r = Range(m.range(at: 1), in: finalVideoPlaylist), let d = Double(finalVideoPlaylist[r]), d.isFinite, d > 0 {
+                totalVideoSeconds += d
+            }
+        }
+        let subTargetDur = max(3600, Int(ceil(totalVideoSeconds)) + 60)
+
         var subResults = [String?](repeating: nil, count: textTracks.count)
         let subGroup = DispatchGroup()
         let subLock = NSLock()
@@ -1107,20 +1181,25 @@ final class StreamExtractor {
             subGroup.enter()
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { subGroup.leave() }
-                guard let initialSub = try? self.syncGet(url: sURL, referer: embedReferer, retries: 1) else { return }
+                guard let initialSub = try? self.syncGet(url: sURL, referer: embedReferer, retries: 0) else { return }
                 var sData = initialSub.0, sCT = initialSub.1
                 var rawVTT = String(data: sData, encoding: .utf8) ?? ""
                 if rawVTT.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") || sURL.path.lowercased().hasSuffix(".m3u8") {
                     let vttRel = rawVTT.components(separatedBy: CharacterSet.newlines).map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty && !$0.hasPrefix("#") }
                     guard let vr = vttRel, let vURL = self.absURL(vr, baseURL: sURL.absoluteString),
-                          let (vData, vCT) = try? self.syncGet(url: vURL, referer: embedReferer, retries: 1) else { return }
+                          let (vData, vCT) = try? self.syncGet(url: vURL, referer: embedReferer, retries: 0) else { return }
                     sData = vData; sCT = vCT
                     rawVTT = String(data: sData, encoding: .utf8) ?? ""
                 }
-                if !sCT.lowercased().contains("vtt") && !rawVTT.trimmingCharacters(in: .whitespacesAndNewlines).uppercased().hasPrefix("WEBVTT") { return }
+                let trimmedSub = rawVTT.trimmingCharacters(in: .whitespacesAndNewlines)
+                let looksValidSub = sCT.lowercased().contains("vtt")
+                    || sCT.lowercased().contains("subrip")
+                    || trimmedSub.uppercased().hasPrefix("WEBVTT")
+                    || trimmedSub.contains("-->")
+                guard !trimmedSub.isEmpty && looksValidSub else { return }
                 let cleanedVTT = cleanVTT(rawVTT)
                 let vttName = "sub_\(idx).vtt", m3u8Name = "sub_\(idx).m3u8"
-                let subPlaylist = "#EXTM3U\n#EXT-X-TARGETDURATION:14400\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:14400.000,\n\(vttName)\n#EXT-X-ENDLIST\n"
+                let subPlaylist = "#EXTM3U\n#EXT-X-TARGETDURATION:\(subTargetDur)\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MEDIA-SEQUENCE:\(videoMediaSeq)\n#EXTINF:\(subTargetDur).000,\n\(vttName)\n#EXT-X-ENDLIST\n"
                 do {
                     try cleanedVTT.write(to: sessionDir.appendingPathComponent(vttName), atomically: true, encoding: .utf8)
                     try subPlaylist.write(to: sessionDir.appendingPathComponent(m3u8Name), atomically: true, encoding: .utf8)
@@ -1132,8 +1211,11 @@ final class StreamExtractor {
                 subLock.lock(); subResults[idx] = entry; subLock.unlock()
             }
         }
-        _ = subGroup.wait(timeout: .now() + 20)
+        // Subtitle fetch is strictly bounded and non-fatal: video playback never blocks if subtitle server hangs.
+        _ = subGroup.wait(timeout: .now() + 6)
+        subLock.lock()
         let subLines = subResults.compactMap { $0 }
+        subLock.unlock()
         if !subLines.isEmpty && !streamInf.contains("SUBTITLES=") { streamInf += ",SUBTITLES=\"subs0\"" }
 
         let hlsVersion = usesFMP4 ? "#EXT-X-VERSION:7" : (audioLines.isEmpty ? "#EXT-X-VERSION:3" : "#EXT-X-VERSION:6")
@@ -1149,7 +1231,8 @@ final class StreamExtractor {
         return MovieStreamResult(
             sessionID: sessionID, title: title, resolutionLabel: resLabel, sourceLabel: sourceLabel,
             masterURL: proxy.masterURL(for: sessionID), audioCount: audioLines.count, subtitleCount: subLines.count,
-            watchKey: wk, resumeSeconds: WatchHistoryStore.shared.getResumeSeconds(key: wk), comparedCount: 1
+            watchKey: wk, resumeSeconds: WatchHistoryStore.shared.getResumeSeconds(key: wk), comparedCount: 1,
+            declaredBitrateKbps: declaredKbps
         )
     }
 }

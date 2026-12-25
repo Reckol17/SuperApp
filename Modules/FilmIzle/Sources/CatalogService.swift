@@ -138,7 +138,8 @@ final class CatalogService {
         ]
         for (k, v) in extraHeaders { headers[k] = v }
 
-        if url.scheme?.lowercased() == "https", DoHHTTPClient.shared.shouldUseDoHFirst(for: host) {
+        let triedDoHFirst = (url.scheme?.lowercased() == "https" && DoHHTTPClient.shared.shouldUseDoHFirst(for: host))
+        if triedDoHFirst {
             if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "GET", headers: headers, timeout: 12),
                (200...299).contains(resp.statusCode) {
                 return String(decoding: resp.data, as: UTF8.self)
@@ -163,7 +164,7 @@ final class CatalogService {
             directFailed = true
         }
         if let result = out { return result }
-        if directFailed && url.scheme?.lowercased() == "https" {
+        if directFailed && !triedDoHFirst && url.scheme?.lowercased() == "https" {
             DoHHTTPClient.shared.markNeedsDoH(host)
             if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "GET", headers: headers, timeout: 12),
                (200...299).contains(resp.statusCode) {
@@ -174,8 +175,17 @@ final class CatalogService {
     }
 
     private func isChallengeHTML(_ html: String?) -> Bool {
-        guard let h = html, !h.isEmpty else { return true }
+        guard let h = html, !h.isEmpty else { return false }
         return h.contains("Doğrulama · DiziPAL") || h.contains("/_bcs?t=") || h.contains("Just a moment")
+    }
+
+    private func fetchDizipalOrjContent(_ urlString: String, referer: String, asText: Bool = false) -> String? {
+        let extra: [String: String] = asText
+            ? ["Accept": "application/json, text/plain, */*"]
+            : [
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            ]
+        return fetchHTML(urlString, referer: referer, extraHeaders: extra)
     }
 
     private func fetchDizipalContent(_ urlString: String, referer: String, asText: Bool = false) -> String? {
@@ -201,7 +211,7 @@ final class CatalogService {
         return out
     }
 
-    private func parseCards(_ html: String, domainURL: String, searchOnly: Bool) -> [[String: Any]] {
+    func parseCards(_ html: String, domainURL: String, searchOnly: Bool) -> [[String: Any]] {
         var items: [[String: Any]] = []
         var seen = Set<String>()
         let pattern = "<a\\b[^>]*href=[\"']((?:https?://[^\"']+)?/(dizi|film)/([^/\"'\\?#]+))[\"'][^>]*>(.*?)</a>"
@@ -229,7 +239,12 @@ final class CatalogService {
                let pURL = URL(string: htmlUnescapeBasic(imgSrc), relativeTo: base)?.absoluteString {
                 poster = pURL
             }
-            let altTitle = htmlUnescapeBasic(firstRegexMatch("<img[^>]+alt=[\"']([^\"']+)[\"']", in: inner, options: [.caseInsensitive]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var altTitle = htmlUnescapeBasic(firstRegexMatch("<img[^>]+alt=[\"']([^\"']+)[\"']", in: inner, options: [.caseInsensitive]) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if let rx = try? NSRegularExpression(pattern: "\\s+(?:Dizi|Film)\\s+izle\\s*$", options: [.caseInsensitive]) {
+                altTitle = rx.stringByReplacingMatches(in: altTitle, range: NSRange(altTitle.startIndex..., in: altTitle), withTemplate: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
 
             var cleaned = inner
             if let spanRx = try? NSRegularExpression(pattern: "<span[^>]*material[^>]*>.*?</span>", options: [.caseInsensitive, .dotMatchesLineSeparators]) {
@@ -256,9 +271,13 @@ final class CatalogService {
             var title = cleaned.isEmpty ? slug.replacingOccurrences(of: "-", with: " ").capitalized : cleaned
             var meta = ""
             let numericCheck = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "0123456789. "))
-            if !altTitle.isEmpty && (!searchOnly || numericCheck.isEmpty) {
+            if !altTitle.isEmpty {
                 title = altTitle
-                if numericCheck.isEmpty && !cleaned.isEmpty { meta = "IMDb \(cleaned)" }
+                if numericCheck.isEmpty && !cleaned.isEmpty {
+                    meta = "IMDb \(cleaned)"
+                } else if let mMeta = firstRegexMatch("\\b((?:Dizi|Film)\\s+\\d{4}(?:\\s*·\\s*[\\d.]+)?|\\d+\\.\\d+\\s+\\d{4}|(?:19|20)\\d{2})\\b", in: cleaned) {
+                    meta = mMeta
+                }
             } else if let mMeta = firstRegexMatch("\\b((?:Dizi|Film)\\s+\\d{4}(?:\\s*·\\s*[\\d.]+)?|\\d+\\.\\d+\\s+\\d{4}|\\d{4})$", in: title) {
                 meta = mMeta
                 title = title.replacingOccurrences(of: mMeta, with: "").trimmingCharacters(in: .whitespaces)
@@ -269,7 +288,7 @@ final class CatalogService {
         return items
     }
 
-    private func parseHFKCards(_ html: String) -> [[String: Any]] {
+    func parseHFKCards(_ html: String) -> [[String: Any]] {
         var items: [[String: Any]] = []
         var seen = Set<String>()
         let pat = "<a\\b[^>]*href=[\"'](/film/([^/\"'\\?#]+))[\"'][^>]*>(.*?)</a>"
@@ -304,15 +323,43 @@ final class CatalogService {
         return items
     }
 
-    private func mergeCatalogItems(_ items: [[String: Any]]) -> [CatalogItem] {
+    private func canonicalSlugKey(url: String, kind: String) -> String? {
+        guard let parsed = URL(string: url) else { return nil }
+        let comps = parsed.pathComponents.filter { $0 != "/" }
+        guard comps.count >= 2 else { return nil }
+        let prefix = comps[0].lowercased()
+        guard ["dizi", "diziler", "film", "filmler"].contains(prefix) else { return nil }
+        var slug = comps[1].lowercased()
+        if let rx = try? NSRegularExpression(pattern: "-(?:izle|(?:19|20)\\d{2})$") {
+            slug = rx.stringByReplacingMatches(in: slug, range: NSRange(slug.startIndex..., in: slug), withTemplate: "")
+        }
+        let normSlug = normalizeCatalogKey(slug.replacingOccurrences(of: "-", with: " "))
+        return normSlug.isEmpty ? nil : "\(normSlug)|\(kind)"
+    }
+
+    func mergeCatalogItems(_ items: [[String: Any]]) -> [CatalogItem] {
         var merged: [String: [String: Any]] = [:]
+        var slugAlias: [String: String] = [:]
         var order: [String] = []
         for it in items {
             let title = (it["title"] as? String) ?? ""
             let kind = (it["kind"] as? String) ?? "dizi"
             let url = (it["url"] as? String) ?? ""
             let norm = normalizeCatalogKey(title)
-            let key = "\(norm.isEmpty ? url : norm)|\(kind)"
+            let primaryKey = "\(norm.isEmpty ? url : norm)|\(kind)"
+            let sKey = canonicalSlugKey(url: url, kind: kind)
+            let key: String
+            if merged[primaryKey] != nil {
+                key = primaryKey
+            } else if let sk = sKey, let existingKey = slugAlias[sk], merged[existingKey] != nil {
+                key = existingKey
+            } else {
+                key = primaryKey
+            }
+            if let sk = sKey, slugAlias[sk] == nil {
+                slugAlias[sk] = key
+            }
+
             let srcName = url.contains("hdfilmkedisi") ? "HDFilmKedisi"
                 : (url.contains("dizipalorjinal") ? "DiziPAL Orj"
                 : (url.contains("dizipal") ? "DiziPAL"
@@ -416,7 +463,7 @@ final class CatalogService {
             defer { grp.leave() }
             let dpoURL = self.dizipalOrjFinder.resolveLatestURL()
             let base = dpoURL.hasSuffix("/") ? String(dpoURL.dropLast()) : dpoURL
-            if let dpoHTML = self.fetchDizipalContent("\(base)/diziler", referer: dpoURL) {
+            if let dpoHTML = self.fetchDizipalOrjContent("\(base)/diziler", referer: dpoURL) {
                 var parsed: [[String: Any]] = []
                 var seen = Set<String>()
                 for m in allRegexMatches("<a[^>]+href=[\"'](/(?:diziler|filmler)/[^\"'?#]+)[\"'][^>]*>(.*?)</a>", in: dpoHTML, options: [.caseInsensitive, .dotMatchesLineSeparators]) {
@@ -510,7 +557,7 @@ final class CatalogService {
             defer { group.leave() }
             let dpoURL = self.dizipalOrjFinder.resolveLatestURL()
             let base = dpoURL.hasSuffix("/") ? String(dpoURL.dropLast()) : dpoURL
-            if let jsonText = self.fetchDizipalContent("\(base)/api/v1/search?q=\(encQ)&per_page=15", referer: dpoURL, asText: true),
+            if let jsonText = self.fetchDizipalOrjContent("\(base)/api/v1/search?q=\(encQ)&per_page=15", referer: dpoURL, asText: true),
                let jsonData = jsonText.data(using: .utf8),
                let payload = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
                let rows = payload["data"] as? [[String: Any]] {
@@ -566,10 +613,18 @@ final class CatalogService {
     private func fetchSingleSeries(_ seriesURL: String) -> SeriesDetail? {
         guard let parsed = URL(string: seriesURL), let host = parsed.host?.lowercased() else { return nil }
         let base = "\(parsed.scheme ?? "https")://\(parsed.host ?? "")"
-        let htmlOpt: String? = host.contains("dizipal")
-            ? fetchDizipalContent(seriesURL, referer: base + "/")
-            : fetchHTML(seriesURL, referer: base + "/")
+        let htmlOpt: String? = host.contains("dizipalorjinal")
+            ? fetchDizipalOrjContent(seriesURL, referer: base + "/")
+            : (host.contains("dizipal")
+                ? fetchDizipalContent(seriesURL, referer: base + "/")
+                : fetchHTML(seriesURL, referer: base + "/"))
         guard let html = htmlOpt else { return nil }
+        return parseSeriesHTML(html, seriesURL: seriesURL, fetchExtraSeasons: true)
+    }
+
+    func parseSeriesHTML(_ html: String, seriesURL: String, fetchExtraSeasons: Bool = false) -> SeriesDetail? {
+        guard let parsed = URL(string: seriesURL), let host = parsed.host?.lowercased() else { return nil }
+        let base = "\(parsed.scheme ?? "https")://\(parsed.host ?? "")"
 
         var title = "Dizi"
         if var rawH1 = firstRegexMatch("<h1[^>]*>(.*?)</h1>", in: html, options: [.caseInsensitive, .dotMatchesLineSeparators]) {
@@ -621,7 +676,7 @@ final class CatalogService {
             }
         }
 
-        if isDD {
+        if isDD && fetchExtraSeasons {
             var seasonNums = Set<Int>()
             for m in allRegexMatches("sezon[-=](\\d+)", in: html, options: [.caseInsensitive]) {
                 if let r = Range(m.range(at: 1), in: html), let n = Int(html[r]) { seasonNums.insert(n) }
@@ -677,27 +732,12 @@ final class CatalogService {
         return SeriesDetail(title: title, poster: poster, url: seriesURL, seasons: seasons)
     }
 
-    func getSeriesEpisodes(urls: [String]) -> SeriesDetail? {
-        guard !urls.isEmpty else { return nil }
-        if urls.count == 1 { return fetchSingleSeries(urls[0]) }
-
-        let grp = DispatchGroup()
-        let lck = NSLock()
-        var results: [SeriesDetail] = []
-        for u in urls {
-            grp.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
-                defer { grp.leave() }
-                if let r = self.fetchSingleSeries(u) { lck.lock(); results.append(r); lck.unlock() }
-            }
-        }
-        _ = grp.wait(timeout: .now() + 15)
-        guard let first = results.first else { return nil }
-
+    func mergeSeriesDetails(_ details: [SeriesDetail], primaryURL: String) -> SeriesDetail? {
+        guard let first = details.first else { return nil }
         var mergedSeasons: [Int: [Int: EpisodeItem]] = [:]
-        let poster = results.first(where: { !$0.poster.isEmpty })?.poster ?? ""
+        let poster = details.first(where: { !$0.poster.isEmpty })?.poster ?? ""
 
-        for r in results {
+        for r in details {
             for (sKey, eps) in r.seasons {
                 var epMap = mergedSeasons[sKey] ?? [:]
                 for ep in eps {
@@ -722,6 +762,27 @@ final class CatalogService {
         for sKey in mergedSeasons.keys.sorted() {
             if let m = mergedSeasons[sKey] { finalSeasons[sKey] = m.keys.sorted().compactMap { m[$0] } }
         }
-        return SeriesDetail(title: first.title, poster: poster, url: urls[0], seasons: finalSeasons)
+        return SeriesDetail(title: first.title, poster: poster, url: primaryURL, seasons: finalSeasons)
+    }
+
+    func getSeriesEpisodes(urls: [String]) -> SeriesDetail? {
+        guard !urls.isEmpty else { return nil }
+        if urls.count == 1 { return fetchSingleSeries(urls[0]) }
+
+        let grp = DispatchGroup()
+        let lck = NSLock()
+        var results: [SeriesDetail] = []
+        for u in urls {
+            grp.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { grp.leave() }
+                if let r = self.fetchSingleSeries(u) { lck.lock(); results.append(r); lck.unlock() }
+            }
+        }
+        _ = grp.wait(timeout: .now() + 18)
+        lck.lock()
+        let snapshot = results
+        lck.unlock()
+        return mergeSeriesDetails(snapshot, primaryURL: urls[0])
     }
 }

@@ -11,6 +11,7 @@ final class LocalProxyServer {
     private var acceptSource: DispatchSourceRead?
     private var running = false
     private let acceptQueue = DispatchQueue(label: "com.filmizle.ios.proxy.accept", qos: .userInitiated)
+    private let acceptQueueKey = DispatchSpecificKey<Bool>()
     private let workerQueue = DispatchQueue(label: "com.filmizle.ios.proxy.worker", qos: .userInitiated, attributes: .concurrent)
     private let urlSession: URLSession
 
@@ -18,19 +19,21 @@ final class LocalProxyServer {
     private var upstreamCookieHeader = ""
     private var upstreamReferer = ""
     private var sessionAuth: [String: (cookieHeader: String, referer: String)] = [:]
+    private var keyCache: [String: Data] = [:]
 
     /// Only enabled in automated tests to proxy a local test upstream server.
     var allowLoopbackUpstream = false
 
     private init() {
+        acceptQueue.setSpecific(key: acceptQueueKey, value: true)
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("FilmIzleIOS", isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         self.rootDir = base
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpMaximumConnectionsPerHost = 16
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 30
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 40
         cfg.waitsForConnectivity = true
         cfg.urlCache = nil
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -48,6 +51,17 @@ final class LocalProxyServer {
         authLock.unlock()
     }
 
+    func hasUpstreamAuth(for sessionID: String) -> Bool {
+        authLock.lock()
+        let exists = sessionAuth[sessionID] != nil
+        authLock.unlock()
+        return exists
+    }
+
+    func upstreamAuth(for sessionID: String?) -> (cookieHeader: String, referer: String) {
+        getUpstreamAuth(for: sessionID)
+    }
+
     private func getUpstreamAuth(for sessionID: String?) -> (String, String) {
         authLock.lock()
         let pair: (String, String)
@@ -62,7 +76,7 @@ final class LocalProxyServer {
 
     var isRunning: Bool {
         stateLock.lock()
-        let ok = running && port > 0 && listenFD >= 0 && acceptSource != nil
+        let ok = running && port > 0 && listenFD >= 0 && acceptSource != nil && Darwin.fcntl(listenFD, F_GETFD) != -1
         stateLock.unlock()
         return ok
     }
@@ -71,13 +85,14 @@ final class LocalProxyServer {
     func ensureRunning() -> Bool {
         try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
         if isRunning { return true }
+        stop()
         return start()
     }
 
     @discardableResult
     func start() -> Bool {
         stateLock.lock()
-        if running && port > 0 && listenFD >= 0 && acceptSource != nil {
+        if running && port > 0 && listenFD >= 0 && acceptSource != nil && Darwin.fcntl(listenFD, F_GETFD) != -1 {
             stateLock.unlock()
             try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
             return true
@@ -127,7 +142,11 @@ final class LocalProxyServer {
             return false
         }
 
+        let readySem = DispatchSemaphore(value: 0)
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        source.setRegistrationHandler {
+            readySem.signal()
+        }
         source.setEventHandler { [weak self] in
             self?.acceptPendingConnections(on: fd)
         }
@@ -137,8 +156,9 @@ final class LocalProxyServer {
         }
 
         stateLock.lock()
-        if running && port > 0 && listenFD >= 0 && acceptSource != nil {
+        if running && port > 0 && listenFD >= 0 && acceptSource != nil && Darwin.fcntl(listenFD, F_GETFD) != -1 {
             stateLock.unlock()
+            source.resume()
             source.cancel()
             return true
         }
@@ -149,6 +169,9 @@ final class LocalProxyServer {
         stateLock.unlock()
 
         source.resume()
+        if DispatchQueue.getSpecific(key: acceptQueueKey) == nil {
+            _ = readySem.wait(timeout: .now() + 1.0)
+        }
         return true
     }
 
@@ -176,6 +199,7 @@ final class LocalProxyServer {
         upstreamCookieHeader = ""
         upstreamReferer = ""
         sessionAuth.removeAll()
+        keyCache.removeAll()
         authLock.unlock()
         urlSession.getAllTasks { tasks in
             tasks.forEach { $0.cancel() }
@@ -184,12 +208,20 @@ final class LocalProxyServer {
     }
 
     func cleanupOld(keeping sessionID: String) {
+        cleanupOld(keepingSessionIDs: [sessionID])
+    }
+
+    func cleanupOld(keepingSessionIDs keepSet: Set<String>) {
         authLock.lock()
-        sessionAuth = sessionAuth.filter { $0.key == sessionID }
+        sessionAuth = sessionAuth.filter { keepSet.contains($0.key) }
+        keyCache = keyCache.filter { entry in
+            guard let prefix = entry.key.split(separator: "|", maxSplits: 1).first else { return false }
+            return keepSet.contains(String(prefix))
+        }
         authLock.unlock()
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(at: rootDir, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
-        for item in items where item.lastPathComponent != sessionID {
+        for item in items where !keepSet.contains(item.lastPathComponent) {
             let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
             if isDir { try? fm.removeItem(at: item) }
         }
@@ -229,7 +261,7 @@ final class LocalProxyServer {
             }
             var one: Int32 = 1
             setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-            var tv = timeval(tv_sec: 15, tv_usec: 0)
+            var tv = timeval(tv_sec: 25, tv_usec: 0)
             setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
             // Ensure client socket is blocking for simple read/write on workerQueue
@@ -389,9 +421,25 @@ final class LocalProxyServer {
             }
         }
 
+        let keyCacheID = "\(sessionID ?? "_")|\(enc)"
+        if route == "/seg.key" && rangeHeader == nil {
+            authLock.lock()
+            let cachedKey = keyCache[keyCacheID]
+            authLock.unlock()
+            if let kData = cachedKey, !kData.isEmpty {
+                let hdrs = [
+                    "Content-Type": "application/octet-stream",
+                    "Accept-Ranges": "bytes",
+                    "Cache-Control": "public, max-age=3600"
+                ]
+                sendResponse(fd: fd, status: 200, reason: "OK", headers: hdrs, body: isHead ? Data() : kData, isHead: isHead)
+                return
+            }
+        }
+
         var upstreamHeaders: [String: String] = ["User-Agent": kDesktopUserAgent]
         let (cookieHdr, ref) = getUpstreamAuth(for: sessionID)
-        if host.contains("hdfilmkedisi") && !cookieHdr.isEmpty {
+        if !cookieHdr.isEmpty && ((sessionID != nil && !sessionID!.isEmpty) || host.contains("hdfilmkedisi")) {
             upstreamHeaders["Cookie"] = cookieHdr
         }
         if !ref.isEmpty {
@@ -410,19 +458,7 @@ final class LocalProxyServer {
         let methodStr = isHead ? "HEAD" : "GET"
         let useDoHFirst = (!isLoopback && scheme == "https" && DoHHTTPClient.shared.shouldUseDoHFirst(for: host))
 
-        if useDoHFirst {
-            for attempt in 0...2 {
-                if let resp = DoHHTTPClient.shared.performRequest(url: remoteURL, method: methodStr, headers: upstreamHeaders, timeout: 10) {
-                    fetchedStatus = resp.statusCode
-                    fetchedData = resp.data
-                    fetchedCT = (resp.headers["content-type"] ?? "").lowercased()
-                    fetchedContentRange = resp.headers["content-range"]
-                    fetchedContentLength = resp.headers["content-length"]
-                    if resp.statusCode < 500 { break }
-                }
-                if attempt < 2 { Thread.sleep(forTimeInterval: 0.15) }
-            }
-        } else {
+        func runDirectFetch() -> Bool {
             var req = URLRequest(url: remoteURL)
             req.httpMethod = methodStr
             for (k, v) in upstreamHeaders { req.setValue(v, forHTTPHeaderField: k) }
@@ -440,7 +476,7 @@ final class LocalProxyServer {
                     sem.signal()
                 }
                 task.resume()
-                if sem.wait(timeout: .now() + 9) == .timedOut {
+                if sem.wait(timeout: .now() + 18) == .timedOut {
                     task.cancel()
                     hadNetworkFailure = true
                     if attempt < 2 { Thread.sleep(forTimeInterval: 0.15); continue }
@@ -461,16 +497,42 @@ final class LocalProxyServer {
                 }
                 if attempt < 2 { Thread.sleep(forTimeInterval: 0.15) }
             }
+            return hadNetworkFailure
+        }
 
-            if fetchedStatus == nil && hadNetworkFailure && !isLoopback && scheme == "https" {
-                if let resp = DoHHTTPClient.shared.performRequest(url: remoteURL, method: methodStr, headers: upstreamHeaders, timeout: 10) {
+        func runDoHFetch(attempts: Int) {
+            for attempt in 0..<attempts {
+                if let resp = DoHHTTPClient.shared.performRequest(url: remoteURL, method: methodStr, headers: upstreamHeaders, timeout: 14) {
                     fetchedStatus = resp.statusCode
                     fetchedData = resp.data
                     fetchedCT = (resp.headers["content-type"] ?? "").lowercased()
                     fetchedContentRange = resp.headers["content-range"]
                     fetchedContentLength = resp.headers["content-length"]
+                    if resp.statusCode < 500 { break }
                 }
+                if attempt + 1 < attempts { Thread.sleep(forTimeInterval: 0.15) }
             }
+        }
+
+        if useDoHFirst {
+            runDoHFetch(attempts: 2)
+            if fetchedStatus == nil {
+                _ = runDirectFetch()
+            }
+        } else {
+            let hadNetworkFailure = runDirectFetch()
+            if fetchedStatus == nil && hadNetworkFailure && !isLoopback && scheme == "https" {
+                DoHHTTPClient.shared.markNeedsDoH(host)
+                runDoHFetch(attempts: 2)
+            }
+        }
+
+        if route == "/seg.key", let st = fetchedStatus, st == 200, !isHead, rangeHeader == nil,
+           let kData = fetchedData, !kData.isEmpty {
+            authLock.lock()
+            if keyCache.count > 48 { keyCache.removeAll() }
+            keyCache[keyCacheID] = kData
+            authLock.unlock()
         }
 
         guard let status = fetchedStatus else {

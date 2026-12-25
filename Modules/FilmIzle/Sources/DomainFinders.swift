@@ -16,8 +16,9 @@ private func probeURLWithDoH(
         return (resp.statusCode, snippet, resp.finalURL)
     }
 
-    if DoHHTTPClient.shared.shouldUseDoHFirst(for: host) {
-        return runDoH()
+    let triedDoHFirst = DoHHTTPClient.shared.shouldUseDoHFirst(for: host)
+    if triedDoHFirst, let hit = runDoH() {
+        return hit
     }
 
     var req = URLRequest(url: url)
@@ -49,7 +50,7 @@ private func probeURLWithDoH(
     if let ok = directResult, (200...399).contains(ok.0) {
         return ok
     }
-    if directFailed {
+    if directFailed && !triedDoHFirst {
         DoHHTTPClient.shared.markNeedsDoH(host)
         return runDoH()
     }
@@ -170,14 +171,16 @@ final class DiziDomainFinder {
                 }
             }
         }
-        _ = group.wait(timeout: .now() + 9)
+        _ = group.wait(timeout: .now() + 5.5)
         if let w = winner {
             defaults.set(w.0, forKey: lastNumKey)
             defaults.set(w.1, forKey: lastURLKey)
             Self.memLock.lock(); Self.memCache = (w.1, Date().timeIntervalSince1970); Self.memLock.unlock()
             return w.1
         }
-        return defaults.string(forKey: lastURLKey) ?? (remoteStr.hasSuffix("/") ? remoteStr : "\(remoteStr)/")
+        let fb = defaults.string(forKey: lastURLKey) ?? (remoteStr.hasSuffix("/") ? remoteStr : "\(remoteStr)/")
+        Self.memLock.lock(); Self.memCache = (fb, Date().timeIntervalSince1970 - Self.cacheTTL + 45); Self.memLock.unlock()
+        return fb
     }
 }
 
@@ -291,14 +294,16 @@ final class DizipalDomainFinder {
                 }
             }
         }
-        _ = grp.wait(timeout: .now() + 9)
+        _ = grp.wait(timeout: .now() + 5.5)
         if let w = winner {
             defaults.set(w.0, forKey: lastNumKey)
             defaults.set(w.1, forKey: lastURLKey)
             Self.memLock.lock(); Self.memCache = (w.1, Date().timeIntervalSince1970); Self.memLock.unlock()
             return w.1
         }
-        return defaults.string(forKey: lastURLKey) ?? (remoteStr.hasSuffix("/") ? remoteStr : "\(remoteStr)/")
+        let fb = defaults.string(forKey: lastURLKey) ?? (remoteStr.hasSuffix("/") ? remoteStr : "\(remoteStr)/")
+        Self.memLock.lock(); Self.memCache = (fb, Date().timeIntervalSince1970 - Self.cacheTTL + 45); Self.memLock.unlock()
+        return fb
     }
 }
 
@@ -409,14 +414,16 @@ final class DizipalOrjDomainFinder {
                 }
             }
         }
-        _ = grp.wait(timeout: .now() + 9)
+        _ = grp.wait(timeout: .now() + 5.5)
         if let w = winner {
             defaults.set(w.0, forKey: lastNumKey)
             defaults.set(w.1, forKey: lastURLKey)
             Self.memLock.lock(); Self.memCache = (w.1, Date().timeIntervalSince1970); Self.memLock.unlock()
             return w.1
         }
-        return defaults.string(forKey: lastURLKey) ?? (remoteStr.hasSuffix("/") ? remoteStr : "\(remoteStr)/")
+        let fb = defaults.string(forKey: lastURLKey) ?? (remoteStr.hasSuffix("/") ? remoteStr : "\(remoteStr)/")
+        Self.memLock.lock(); Self.memCache = (fb, Date().timeIntervalSince1970 - Self.cacheTTL + 45); Self.memLock.unlock()
+        return fb
     }
 }
 
@@ -494,6 +501,10 @@ final class DDiziBoxDomainFinder {
                 return resolved
             }
         }
-        return unique.first.map { $0 + "/" } ?? "https://ddizibox.live/"
+        let fb = unique.first.map { $0 + "/" } ?? "https://ddizibox.live/"
+        Self.memLock.lock()
+        Self.memCache = (fb, Date().timeIntervalSince1970 - Self.cacheTTL + 45)
+        Self.memLock.unlock()
+        return fb
     }
 }
