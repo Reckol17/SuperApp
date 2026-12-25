@@ -25,14 +25,14 @@ enum KickIzleModule {
     static let descriptor = MiniAppDescriptor(
         id: "kickizle",
         title: "KickIzle",
-        subtitle: "Hype VOD, canlı yayın & sohbet",
+        subtitle: "Hype geçmiş yayınları (VOD)",
         systemImage: "play.tv.fill",
         assetImage: "KickIzleIcon",
         gradientColors: [
             Color(red: 0.33, green: 0.99, blue: 0.09),
             Color(red: 0.07, green: 0.45, blue: 0.14)
         ],
-        badge: "KICK",
+        badge: "VOD",
         onLaunch: {
             bootstrapIfNeeded()
         },

@@ -528,16 +528,13 @@ final class SuperAppPlaybackStressTests: XCTestCase {
 
     // MARK: Test 8 — KickIzle API/JSON/HLS Parser & Error/Timeout Handling
     func test8_KickIzleAPIJSONHLSParserAndErrorHandling() throws {
-        // 1) Channel Info JSON parse (including live + chatroom)
+        // 1) Channel Info JSON parse
         let chJSON = """
         {
           "id": 24783370,
           "slug": "hype",
           "followers_count": 597031,
-          "playback_url": "https://example.live-video.net/master.m3u8",
-          "chatroom": {"id": 24495088},
-          "user": {"username": "Hype", "profile_pic": "https://kick.com/hype.jpg", "bio": "VOD"},
-          "livestream": {"is_live": true, "session_title": "Gece Yayını", "viewer_count": 4200, "categories": [{"name": "Just Chatting"}]}
+          "user": {"username": "Hype", "profile_pic": "https://kick.com/hype.jpg"}
         }
         """
         let ch = KickService.parseChannelInfo(data: Data(chJSON.utf8))
@@ -545,9 +542,6 @@ final class SuperAppPlaybackStressTests: XCTestCase {
         XCTAssertEqual(ch?.id, 24783370)
         XCTAssertEqual(ch?.username, "Hype")
         XCTAssertEqual(ch?.followersCount, 597031)
-        XCTAssertEqual(ch?.isLive, true)
-        XCTAssertEqual(ch?.chatroomID, 24495088)
-        XCTAssertEqual(ch?.liveCategory, "Just Chatting")
 
         // 2) VOD v1 JSON parse
         let vodJSON = """
@@ -571,26 +565,7 @@ final class SuperAppPlaybackStressTests: XCTestCase {
         XCTAssertEqual(vods[0].durationSec, 7200)
         XCTAssertEqual(vods[0].category, "Knight Online")
 
-        // 3) Chat messages + Emote parsing
-        let chatJSON = """
-        {
-          "data": {
-            "messages": [{
-              "id": "msg-1",
-              "content": "Selam [emote:37226:KEKW] harika yayın!",
-              "created_at": "2026-12-25T16:00:00Z",
-              "sender": {"username": "ModAli", "identity": {"color": "#53fc18", "badges": [{"type": "moderator", "text": "Moderator"}]}}
-            }]
-          }
-        }
-        """
-        let msgs = KickService.parseChatMessages(data: Data(chatJSON.utf8))
-        XCTAssertEqual(msgs.count, 1)
-        XCTAssertEqual(msgs[0].username, "ModAli")
-        XCTAssertEqual(msgs[0].segments.count, 3)
-        XCTAssertEqual(msgs[0].segments[1], .emote(id: "37226", name: "KEKW"))
-
-        // 4) HTML m3u8 extraction + Master playlist variant parsing & quality selection
+        // 3) HTML m3u8 extraction + Master playlist variant parsing & quality selection
         let html = #"{"source":"https:\/\/stream.kick.com\/abc\/media\/hls\/master.m3u8"}"#
         let extractedM3U8 = KickHLSParser.extractM3U8FromHTML(html)
         XCTAssertEqual(extractedM3U8, "https://stream.kick.com/abc/media/hls/master.m3u8")
@@ -611,7 +586,7 @@ final class SuperAppPlaybackStressTests: XCTestCase {
         XCTAssertEqual(KickHLSParser.chooseVariant(from: variants, preferredQuality: "720p60")?.label, "720p60")
         XCTAssertEqual(KickHLSParser.chooseVariant(from: variants, preferredQuality: "auto")?.label, "1080p60")
 
-        // 5) Error & stale-session protection in KickPlayerViewModel
+        // 4) Error & stale-session protection in KickPlayerViewModel
         let timeoutErr = KickServiceError.timeout("1/3 Kanal/API")
         XCTAssertTrue(timeoutErr.localizedDescription.contains("15 sn"))
 
@@ -619,10 +594,7 @@ final class SuperAppPlaybackStressTests: XCTestCase {
         let badStream = KickStreamResult(
             uuid: "invalid",
             channelSlug: "hype",
-            channelID: 0,
-            chatroomID: 0,
             title: "Invalid",
-            isLive: false,
             masterURL: "",
             proxyURL: URL(string: "http://127.0.0.1:9999/missing/master.m3u8")!,
             sessionID: "missing",
@@ -791,10 +763,7 @@ final class SuperAppPlaybackStressTests: XCTestCase {
         try Data("kick-stale".utf8).write(to: kickTmp)
         XCTAssertTrue(FileManager.default.fileExists(atPath: kickTmp.path))
 
-        let chatMgr = KickLiveChatManager()
-        chatMgr.connect(channelID: 0, chatroomID: 0)
-
-        // Exit KickIzle: proxy, cloud sync, chat, and tmp must all clean up
+        // Exit KickIzle: proxy, cloud sync, and tmp must all clean up
         KickIzleModule.shutdown()
         SuperAppResourceCleaner.purgeTemporaryFilesAndCaches()
 
@@ -806,7 +775,6 @@ final class SuperAppPlaybackStressTests: XCTestCase {
         XCTAssertEqual(KickLocalProxyServer.shared.port, 0, "Kick proxy port must reset to 0 on exit")
         XCTAssertFalse(KickCloudSyncService.shared.isRunning, "KickCloudSyncService must stop on exit")
         XCTAssertFalse(FileManager.default.fileExists(atPath: kickTmp.path), "Kick tmp files must be deleted on exit")
-        XCTAssertFalse(chatMgr.isConnected, "KickLiveChatManager must disconnect on exit")
 
         // Re-enter KickIzle and play cleanly
         SuperAppResourceCleaner.cancelPendingCleanup()

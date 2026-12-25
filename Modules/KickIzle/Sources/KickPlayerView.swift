@@ -27,7 +27,7 @@ struct KickVideoLayerView: UIViewRepresentable {
     }
 }
 
-// MARK: - Player ViewModel (3-Stage Loading, 15s Timeout, Speed/Quality/Seek, Clean Shutdown)
+// MARK: - VOD Player ViewModel (3-Stage Loading, 15s Timeout, Speed/Quality/Seek, Clean Shutdown)
 
 final class KickPlayerViewModel: ObservableObject {
     let player = AVPlayer()
@@ -110,12 +110,7 @@ final class KickPlayerViewModel: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = true
 
         currentStream = stream
-        if stream.isLive {
-            pendingResume = 0
-            playbackSpeed = 1.0
-        } else {
-            pendingResume = resumeOverride ?? KickWatchHistoryStore.shared.getResumeSeconds(watchKey: stream.uuid)
-        }
+        pendingResume = resumeOverride ?? KickWatchHistoryStore.shared.getResumeSeconds(watchKey: stream.uuid)
         isApplyingResume = pendingResume > 0
         lastSavedTick = pendingResume
         loadingStageText = "3/3 Oynatıcı bağlanıyor"
@@ -124,7 +119,7 @@ final class KickPlayerViewModel: ObservableObject {
 
         let asset = AVURLAsset(url: stream.proxyURL)
         let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = stream.isLive ? 8.0 : 30.0
+        item.preferredForwardBufferDuration = 30.0
         player.automaticallyWaitsToMinimizeStalling = true
         player.isMuted = isMuted
         player.replaceCurrentItem(with: item)
@@ -143,7 +138,7 @@ final class KickPlayerViewModel: ObservableObject {
                     } else if let metaDur = stream.meta["duration"] as? Int, metaDur > 0 {
                         self.duration = Double(metaDur)
                     }
-                    if self.pendingResume > 0 && !stream.isLive {
+                    if self.pendingResume > 0 {
                         let sec = Double(self.pendingResume)
                         self.pendingResume = 0
                         self.currentTime = sec
@@ -170,7 +165,7 @@ final class KickPlayerViewModel: ObservableObject {
                             self.isBuffering = false
                         } else if self.player.rate == 0 {
                             self.player.play()
-                            if !stream.isLive && self.playbackSpeed != 1.0 {
+                            if self.playbackSpeed != 1.0 {
                                 self.player.rate = self.playbackSpeed
                             }
                             self.isPlaying = true
@@ -243,7 +238,7 @@ final class KickPlayerViewModel: ObservableObject {
             if cur.isFinite { self.currentTime = max(0, cur) }
             if dur.isFinite && dur > 0 { self.duration = dur }
 
-            if let st = self.currentStream, !st.isLive, cur.isFinite {
+            if let st = self.currentStream, cur.isFinite {
                 let curInt = Int(cur)
                 if curInt >= 10 && abs(curInt - self.lastSavedTick) >= 5 {
                     self.lastSavedTick = curInt
@@ -262,7 +257,7 @@ final class KickPlayerViewModel: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                 guard let self = self else { return }
                 self.player.play()
-                if let st = self.currentStream, !st.isLive, self.playbackSpeed != 1.0 {
+                if self.playbackSpeed != 1.0 {
                     self.player.rate = self.playbackSpeed
                 }
             }
@@ -276,7 +271,7 @@ final class KickPlayerViewModel: ObservableObject {
 
     func switchVariant(_ variant: KickVariant) {
         guard let st = currentStream, KickLocalProxyServer.shared.ensureRunning() else { return }
-        let savedSec = st.isLive ? 0 : Int(currentTime)
+        let savedSec = Int(currentTime)
         let sid = KickLocalProxyServer.shared.registerSession(variants: st.variants, chosen: variant)
         guard let newProxyURL = KickLocalProxyServer.shared.masterURL(for: sid) else { return }
 
@@ -284,10 +279,7 @@ final class KickPlayerViewModel: ObservableObject {
         let updated = KickStreamResult(
             uuid: st.uuid,
             channelSlug: st.channelSlug,
-            channelID: st.channelID,
-            chatroomID: st.chatroomID,
             title: st.title,
-            isLive: st.isLive,
             masterURL: st.masterURL,
             proxyURL: newProxyURL,
             sessionID: sid,
@@ -295,7 +287,7 @@ final class KickPlayerViewModel: ObservableObject {
             chosenLabel: variant.label,
             meta: st.meta
         )
-        load(stream: updated, resumeOverride: st.isLive ? 0 : savedSec)
+        load(stream: updated, resumeOverride: savedSec)
     }
 
     func setSpeed(_ speed: Float) {
@@ -318,7 +310,7 @@ final class KickPlayerViewModel: ObservableObject {
             saveProgressNow()
         } else {
             player.play()
-            if let st = currentStream, !st.isLive, playbackSpeed != 1.0 {
+            if playbackSpeed != 1.0 {
                 player.rate = playbackSpeed
             }
             isPlaying = true
@@ -327,7 +319,6 @@ final class KickPlayerViewModel: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        guard currentStream?.isLive != true else { return }
         let clamped = max(0, min(seconds, duration > 0 ? duration : seconds))
         currentTime = clamped
         player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
@@ -342,7 +333,7 @@ final class KickPlayerViewModel: ObservableObject {
     }
 
     func saveProgressNow() {
-        guard let st = currentStream, !st.isLive, !st.uuid.isEmpty, !isApplyingResume else { return }
+        guard let st = currentStream, !st.uuid.isEmpty, !isApplyingResume else { return }
         let rawCur = CMTimeGetSeconds(player.currentTime())
         let cur = (rawCur.isFinite && rawCur >= 0) ? rawCur : currentTime
         let curInt = Int(cur)
@@ -361,7 +352,7 @@ final class KickPlayerViewModel: ObservableObject {
                 return false
             }
         }
-        load(stream: st, resumeOverride: st.isLive ? 0 : Int(currentTime))
+        load(stream: st, resumeOverride: Int(currentTime))
         return true
     }
 
@@ -434,7 +425,7 @@ final class KickPlayerViewModel: ObservableObject {
     }
 }
 
-// MARK: - Kick Cinema Player View (Portrait Video+Chat / Landscape Fullscreen + Collapsible Chat)
+// MARK: - Kick Cinema VOD Player View
 
 struct KickCinemaPlayerView: View {
     let stream: KickStreamResult
@@ -442,83 +433,18 @@ struct KickCinemaPlayerView: View {
     let onClose: () -> Void
 
     @StateObject private var vm = KickPlayerViewModel()
-    @StateObject private var chatManager = KickLiveChatManager()
     @ObservedObject private var orientationManager = OrientationManager.shared
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var showControls = true
-    @State private var showLandscapeChat = false
     @State private var hideTask: DispatchWorkItem?
     @State private var loadedSessionID: String?
 
     var body: some View {
-        GeometryReader { geo in
-            let isWideLandscape = geo.size.width > geo.size.height || orientationManager.isLandscape
-            let usePortraitLiveStack = stream.isLive && !isWideLandscape
-            let layout = usePortraitLiveStack
-                ? AnyLayout(VStackLayout(spacing: 0))
-                : AnyLayout(HStackLayout(spacing: 0))
-
-            ZStack {
-                Color.black.ignoresSafeArea()
-
-                layout {
-                    videoStageView(isWideLandscape: isWideLandscape)
-                        .frame(
-                            width: usePortraitLiveStack ? geo.size.width : nil,
-                            height: usePortraitLiveStack ? min(geo.size.width * 9.0 / 16.0, geo.size.height * 0.42) : nil
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: usePortraitLiveStack ? nil : .infinity)
-
-                    if usePortraitLiveStack {
-                        KickLiveChatPanel(
-                            chatManager: chatManager,
-                            channelSlug: stream.channelSlug,
-                            isCompact: false
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if stream.isLive && isWideLandscape && showLandscapeChat {
-                        KickLiveChatPanel(
-                            chatManager: chatManager,
-                            channelSlug: stream.channelSlug,
-                            isCompact: true
-                        )
-                        .frame(width: min(300, geo.size.width * 0.34))
-                        .transition(.move(edge: .trailing))
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            }
-        }
-        .statusBarHidden(orientationManager.isLandscape || !stream.isLive)
-        .onAppear {
-            OrientationManager.shared.allowLandscape()
-            if loadedSessionID != stream.sessionID {
-                loadedSessionID = stream.sessionID
-                vm.load(stream: stream)
-                if stream.isLive {
-                    chatManager.connect(channelID: stream.channelID, chatroomID: stream.chatroomID)
-                }
-            }
-            scheduleAutoHide()
-        }
-        .onDisappear {
-            chatManager.disconnect()
-            vm.stop()
-            OrientationManager.shared.lockPortrait()
-        }
-        .onChange(of: scenePhase) { newPhase in
-            if newPhase != .active {
-                vm.saveProgressNow()
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func videoStageView(isWideLandscape: Bool) -> some View {
         ZStack {
-            Color.black
+            Color.black.ignoresSafeArea()
             KickVideoLayerView(player: vm.player)
+                .ignoresSafeArea()
                 .onTapGesture { toggleControls() }
 
             if vm.isBuffering && vm.errorMessage == nil {
@@ -550,7 +476,6 @@ struct KickCinemaPlayerView: View {
                         Button("Tekrar Dene") {
                             if !vm.retryCurrentStream() {
                                 if let onRetry = onRetryExtract {
-                                    chatManager.disconnect()
                                     vm.stop()
                                     onRetry()
                                 } else {
@@ -575,14 +500,30 @@ struct KickCinemaPlayerView: View {
             }
 
             if showControls {
-                controlsOverlay(isWideLandscape: isWideLandscape)
+                controlsOverlay
             }
         }
-        .clipped()
+        .statusBarHidden(true)
+        .onAppear {
+            OrientationManager.shared.allowLandscape()
+            if loadedSessionID != stream.sessionID {
+                loadedSessionID = stream.sessionID
+                vm.load(stream: stream)
+            }
+            scheduleAutoHide()
+        }
+        .onDisappear {
+            vm.stop()
+            OrientationManager.shared.lockPortrait()
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase != .active {
+                vm.saveProgressNow()
+            }
+        }
     }
 
-    @ViewBuilder
-    private func controlsOverlay(isWideLandscape: Bool) -> some View {
+    private var controlsOverlay: some View {
         VStack(spacing: 0) {
             // Top bar
             HStack(spacing: 10) {
@@ -597,37 +538,12 @@ struct KickCinemaPlayerView: View {
                         .font(.subheadline.bold())
                         .foregroundColor(.white)
                         .lineLimit(1)
-                    HStack(spacing: 6) {
-                        if stream.isLive {
-                            Text("CANLI")
-                                .font(.system(size: 10, weight: .black))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.red, in: Capsule())
-                        }
-                        Text("\(vm.activeQualityLabel) • VideoToolbox")
-                            .font(.caption2.monospaced())
-                            .foregroundColor(KickTheme.kickGreen)
-                    }
+                    Text("\(vm.activeQualityLabel) • VideoToolbox")
+                        .font(.caption2.monospaced())
+                        .foregroundColor(KickTheme.kickGreen)
                 }
 
                 Spacer()
-
-                if stream.isLive && isWideLandscape {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            showLandscapeChat.toggle()
-                        }
-                        scheduleAutoHide()
-                    } label: {
-                        Image(systemName: showLandscapeChat ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundColor(showLandscapeChat ? KickTheme.kickGreen : .white)
-                            .padding(8)
-                            .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
-                    }
-                }
 
                 if !stream.variants.isEmpty {
                     Menu {
@@ -649,24 +565,22 @@ struct KickCinemaPlayerView: View {
                     }
                 }
 
-                if !stream.isLive {
-                    Menu {
-                        ForEach(KickPlayerViewModel.speedOptions, id: \.self) { spd in
-                            Button {
-                                vm.setSpeed(spd)
-                                scheduleAutoHide()
-                            } label: {
-                                Label(String(format: "%.2gx", spd), systemImage: vm.playbackSpeed == spd ? "checkmark" : "")
-                            }
+                Menu {
+                    ForEach(KickPlayerViewModel.speedOptions, id: \.self) { spd in
+                        Button {
+                            vm.setSpeed(spd)
+                            scheduleAutoHide()
+                        } label: {
+                            Label(String(format: "%.2gx", spd), systemImage: vm.playbackSpeed == spd ? "checkmark" : "")
                         }
-                    } label: {
-                        Text(String(format: "%.2gx", vm.playbackSpeed))
-                            .font(.caption.bold().monospacedDigit())
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 5)
-                            .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
                     }
+                } label: {
+                    Text(String(format: "%.2gx", vm.playbackSpeed))
+                        .font(.caption.bold().monospacedDigit())
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 7))
                 }
             }
             .padding(.horizontal, 14)
@@ -676,45 +590,39 @@ struct KickCinemaPlayerView: View {
             Spacer()
 
             // Center transport
-            HStack(spacing: stream.isLive ? 24 : 26) {
-                if !stream.isLive {
-                    Button { vm.skip(by: -30); scheduleAutoHide() } label: {
-                        VStack(spacing: 2) {
-                            Image(systemName: "gobackward.30").font(.title2)
-                            Text("-30sn").font(.system(size: 10, weight: .semibold))
-                        }
-                        .foregroundColor(.white)
+            HStack(spacing: 24) {
+                Button { vm.skip(by: -30); scheduleAutoHide() } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "gobackward.30").font(.title2)
+                        Text("-30sn").font(.system(size: 10, weight: .semibold))
                     }
-                    Button { vm.skip(by: -10); scheduleAutoHide() } label: {
-                        Image(systemName: "gobackward.10").font(.title2).foregroundColor(.white)
-                    }
+                    .foregroundColor(.white)
                 }
-
+                Button { vm.skip(by: -10); scheduleAutoHide() } label: {
+                    Image(systemName: "gobackward.10").font(.title2).foregroundColor(.white)
+                }
                 Button { vm.togglePlayPause(); scheduleAutoHide() } label: {
                     Image(systemName: vm.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 50))
+                        .font(.system(size: 52))
                         .foregroundColor(.white)
                 }
-
-                if !stream.isLive {
-                    Button { vm.skip(by: 10); scheduleAutoHide() } label: {
-                        Image(systemName: "goforward.10").font(.title2).foregroundColor(.white)
+                Button { vm.skip(by: 10); scheduleAutoHide() } label: {
+                    Image(systemName: "goforward.10").font(.title2).foregroundColor(.white)
+                }
+                Button { vm.skip(by: 30); scheduleAutoHide() } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: "goforward.30").font(.title2)
+                        Text("+30sn").font(.system(size: 10, weight: .semibold))
                     }
-                    Button { vm.skip(by: 30); scheduleAutoHide() } label: {
-                        VStack(spacing: 2) {
-                            Image(systemName: "goforward.30").font(.title2)
-                            Text("+30sn").font(.system(size: 10, weight: .semibold))
-                        }
+                    .foregroundColor(.white)
+                }
+                Button { vm.skip(by: 300); scheduleAutoHide() } label: {
+                    Text("+5dk")
+                        .font(.caption.bold())
                         .foregroundColor(.white)
-                    }
-                    Button { vm.skip(by: 300); scheduleAutoHide() } label: {
-                        Text("+5dk")
-                            .font(.caption.bold())
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 7))
-                    }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 7))
                 }
             }
 
@@ -722,37 +630,26 @@ struct KickCinemaPlayerView: View {
 
             // Bottom seek bar + mute + safe-area Yan İzle / Döndür button
             VStack(spacing: 6) {
-                if !stream.isLive {
-                    Slider(
-                        value: Binding(
-                            get: { vm.currentTime },
-                            set: { vm.currentTime = $0 }
-                        ),
-                        in: 0...max(1, vm.duration),
-                        onEditingChanged: { editing in
-                            vm.isSeeking = editing
-                            if !editing {
-                                vm.seek(to: vm.currentTime)
-                                scheduleAutoHide()
-                            }
+                Slider(
+                    value: Binding(
+                        get: { vm.currentTime },
+                        set: { vm.currentTime = $0 }
+                    ),
+                    in: 0...max(1, vm.duration),
+                    onEditingChanged: { editing in
+                        vm.isSeeking = editing
+                        if !editing {
+                            vm.seek(to: vm.currentTime)
+                            scheduleAutoHide()
                         }
-                    )
-                    .tint(KickTheme.kickGreen)
-                }
+                    }
+                )
+                .tint(KickTheme.kickGreen)
 
                 HStack(spacing: 12) {
-                    if stream.isLive {
-                        HStack(spacing: 5) {
-                            Circle().fill(Color.red).frame(width: 7, height: 7)
-                            Text("Canlı Akış")
-                                .font(.caption.bold())
-                                .foregroundColor(.white)
-                        }
-                    } else {
-                        Text("\(kickFormatClock(vm.currentTime)) / \(kickFormatClock(vm.duration))")
-                            .font(.caption.monospacedDigit())
-                            .foregroundColor(.white.opacity(0.9))
-                    }
+                    Text("\(kickFormatClock(vm.currentTime)) / \(kickFormatClock(vm.duration))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.white.opacity(0.9))
 
                     Spacer()
 
@@ -799,7 +696,6 @@ struct KickCinemaPlayerView: View {
     }
 
     private func closePlayer() {
-        chatManager.disconnect()
         vm.stop()
         OrientationManager.shared.lockPortrait()
         onClose()
@@ -821,101 +717,5 @@ struct KickCinemaPlayerView: View {
         }
         hideTask = task
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: task)
-    }
-}
-
-// MARK: - Live Chat Panel
-
-struct KickLiveChatPanel: View {
-    @ObservedObject var chatManager: KickLiveChatManager
-    let channelSlug: String
-    let isCompact: Bool
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(chatManager.isConnected ? KickTheme.kickGreen : Color.orange)
-                    .frame(width: 8, height: 8)
-                Text(chatManager.connectionStateText)
-                    .font(.caption.bold())
-                    .foregroundColor(.white)
-                Spacer()
-                Text("#\(channelSlug)")
-                    .font(.caption2.monospaced())
-                    .foregroundColor(KickTheme.muted)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(KickTheme.panel)
-
-            Divider().background(Color.white.opacity(0.08))
-
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: isCompact ? 5 : 7) {
-                        if chatManager.messages.isEmpty {
-                            Text("Sohbet mesajları bekleniyor...")
-                                .font(.caption)
-                                .foregroundColor(KickTheme.muted)
-                                .padding(.top, 16)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                        } else {
-                            ForEach(chatManager.messages) { msg in
-                                KickChatRowView(message: msg, isCompact: isCompact)
-                                    .id(msg.id)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                }
-                .background(KickTheme.bg)
-                .onChange(of: chatManager.messages.last?.id) { lastID in
-                    if let id = lastID {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo(id, anchor: .bottom)
-                        }
-                    }
-                }
-            }
-        }
-        .background(KickTheme.bg)
-    }
-}
-
-private struct KickChatRowView: View {
-    let message: KickChatMessage
-    let isCompact: Bool
-
-    var body: some View {
-        let userColor = Color(kickHex: message.colorHex, fallback: KickTheme.kickGreen)
-        HStack(alignment: .top, spacing: 5) {
-            VStack(alignment: .leading, spacing: 2) {
-                formattedMessageText(userColor: userColor)
-                    .font(isCompact ? .caption2 : .caption)
-                    .foregroundColor(.white.opacity(0.92))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    private func formattedMessageText(userColor: Color) -> Text {
-        var acc = Text("")
-        if let firstBadge = message.badges.first, !firstBadge.isEmpty {
-            let short = String(firstBadge.prefix(3)).uppercased()
-            acc = acc + Text("[\(short)] ").fontWeight(.bold).foregroundColor(KickTheme.kickGreen)
-        }
-        acc = acc + Text(message.username).fontWeight(.bold).foregroundColor(userColor)
-        acc = acc + Text(": ").foregroundColor(KickTheme.muted)
-        for seg in message.segments {
-            switch seg {
-            case .text(let s):
-                acc = acc + Text(s)
-            case .emote(_, let name):
-                acc = acc + Text(" [\(name)] ").fontWeight(.semibold).foregroundColor(KickTheme.kickGreen)
-            }
-        }
-        return acc
     }
 }

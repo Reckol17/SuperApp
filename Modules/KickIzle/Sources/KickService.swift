@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - Kick API & Stream Service (Ephemeral Zero-Disk Networking)
+// MARK: - Kick VOD API & Stream Service (Ephemeral Zero-Disk Networking)
 
 enum KickServiceError: LocalizedError {
     case invalidURL
@@ -55,9 +55,7 @@ final class KickService {
 
     private func performRequest(
         _ urlString: String,
-        method: String = "GET",
         headers: [String: String] = [:],
-        body: Data? = nil,
         timeout: TimeInterval = 14.0,
         retries: Int = 2
     ) throws -> (status: Int, data: Data) {
@@ -73,8 +71,7 @@ final class KickService {
 
         for attempt in 0..<max(1, retries) {
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: timeout)
-            req.httpMethod = method
-            req.httpBody = body
+            req.httpMethod = "GET"
             req.setValue(kKickUserAgent, forHTTPHeaderField: "User-Agent")
             req.setValue("https://kick.com/", forHTTPHeaderField: "Referer")
             req.setValue("https://kick.com", forHTTPHeaderField: "Origin")
@@ -159,44 +156,18 @@ final class KickService {
         let username = (user["username"] as? String) ?? slug.capitalized
         let profilePic = (user["profile_pic"] as? String) ?? ""
         let followers = (obj["followers_count"] as? Int) ?? (obj["followersCount"] as? Int) ?? 0
-        let bio = (user["bio"] as? String) ?? ""
-        let playbackURL = (obj["playback_url"] as? String) ?? ""
-        let chatroom = obj["chatroom"] as? [String: Any] ?? [:]
-        let chatroomID = (chatroom["id"] as? Int) ?? 0
-
-        let ls = obj["livestream"] as? [String: Any]
-        let isLive = (ls != nil) && ((ls?["is_live"] as? Bool) ?? true)
-        let liveTitle = (ls?["session_title"] as? String) ?? ""
-        let liveViewers = (ls?["viewer_count"] as? Int) ?? (ls?["viewers"] as? Int) ?? 0
-        var liveCat = ""
-        if let cats = ls?["categories"] as? [[String: Any]], let first = cats.first {
-            liveCat = (first["name"] as? String) ?? ""
-        }
-        var liveThumb = ""
-        if let th = ls?["thumbnail"] as? [String: Any] {
-            liveThumb = (th["url"] as? String) ?? (th["src"] as? String) ?? ""
-        }
-
         return KickChannelInfo(
             id: id,
             slug: slug,
             username: username,
             profilePic: profilePic,
-            followersCount: followers,
-            bio: bio,
-            isLive: isLive,
-            playbackURL: playbackURL,
-            liveTitle: liveTitle,
-            liveViewers: liveViewers,
-            liveCategory: liveCat,
-            liveThumbnail: liveThumb,
-            chatroomID: chatroomID
+            followersCount: followers
         )
     }
 
     // MARK: - Channel VODs
 
-    func getChannelVideos(channelID: Int, slug: String = kKickDefaultSlug) throws -> [KickVODItem] {
+    func getChannelVideos(channelID: Int = kKickDefaultChannelID, slug: String = kKickDefaultSlug) throws -> [KickVODItem] {
         if channelID > 0 {
             if let resp = try? performRequest(
                 "https://web.kick.com/api/v1/channels/\(channelID)/videos",
@@ -263,7 +234,6 @@ final class KickService {
             let thumbSrc = (thumbObj["src"] as? String) ?? (thumbObj["url"] as? String) ?? ""
             let cats = raw["categories"] as? [[String: Any]] ?? []
             let catName = (cats.first?["name"] as? String) ?? ""
-            // v2 duration is in milliseconds
             let rawDur = (raw["duration"] as? Int) ?? 0
             let durSec = rawDur > 86400 ? (rawDur / 1000) : max(0, rawDur)
             let views = (raw["views"] as? Int) ?? (raw["viewer_count"] as? Int) ?? 0
@@ -288,230 +258,7 @@ final class KickService {
         return items
     }
 
-    // MARK: - Channel Clips
-
-    func getChannelClips(slug: String) throws -> [KickClipItem] {
-        let encoded = slug.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? slug
-        let resp = try performRequest(
-            "https://kick.com/api/v2/channels/\(encoded)/clips",
-            headers: ["Accept": "application/json"]
-        )
-        return Self.parseClips(data: resp.data, defaultSlug: slug)
-    }
-
-    static func parseClips(data: Data, defaultSlug: String) -> [KickClipItem] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let arr = root["clips"] as? [[String: Any]] else {
-            return []
-        }
-        var out: [KickClipItem] = []
-        for raw in arr {
-            guard let id = raw["id"] as? String, !id.isEmpty else { continue }
-            let clipURL = (raw["clip_url"] as? String) ?? (raw["video_url"] as? String) ?? ""
-            guard !clipURL.isEmpty else { continue }
-            let title = ((raw["title"] as? String) ?? "Klip").trimmingCharacters(in: .whitespacesAndNewlines)
-            let thumb = (raw["thumbnail_url"] as? String) ?? ""
-            let dur = max(0, (raw["duration"] as? Int) ?? 0)
-            let views = (raw["views"] as? Int) ?? (raw["view_count"] as? Int) ?? 0
-            let createdAt = (raw["created_at"] as? String) ?? ""
-            out.append(KickClipItem(
-                id: id,
-                title: title,
-                thumbnail: thumb,
-                videoURL: clipURL,
-                durationSec: dur,
-                views: views,
-                createdAt: createdAt,
-                channelSlug: defaultSlug
-            ))
-        }
-        return out
-    }
-
-    // MARK: - Featured Live Streams & Categories
-
-    func getFeaturedLivestreams(language: String = "tr") throws -> [KickLiveStreamItem] {
-        let lang = language.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "tr"
-        let resp = try performRequest(
-            "https://kick.com/stream/featured-livestreams/\(lang)",
-            headers: ["Accept": "application/json"]
-        )
-        return Self.parseFeaturedLivestreams(data: resp.data)
-    }
-
-    static func parseFeaturedLivestreams(data: Data) -> [KickLiveStreamItem] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let arr = root["data"] as? [[String: Any]] else {
-            return []
-        }
-        var out: [KickLiveStreamItem] = []
-        for raw in arr {
-            let id = (raw["id"] as? Int) ?? 0
-            let channel = raw["channel"] as? [String: Any] ?? [:]
-            let user = channel["user"] as? [String: Any] ?? [:]
-            let slug = (channel["slug"] as? String) ?? ""
-            guard !slug.isEmpty else { continue }
-            let chID = (raw["channel_id"] as? Int) ?? (channel["id"] as? Int) ?? 0
-            let username = (user["username"] as? String) ?? slug
-            let pic = (user["profilepic"] as? String) ?? (user["profile_pic"] as? String) ?? ""
-            let title = ((raw["session_title"] as? String) ?? "Canlı Yayın").trimmingCharacters(in: .whitespacesAndNewlines)
-            let viewers = (raw["viewer_count"] as? Int) ?? (raw["viewers"] as? Int) ?? 0
-            let language = (raw["language"] as? String) ?? ""
-            let thumbObj = raw["thumbnail"] as? [String: Any] ?? [:]
-            var thumb = (thumbObj["src"] as? String) ?? (thumbObj["url"] as? String) ?? ""
-            if thumb.isEmpty, let srcset = thumbObj["srcset"] as? String {
-                thumb = srcset.components(separatedBy: " ").first ?? ""
-            }
-            let cats = raw["categories"] as? [[String: Any]] ?? []
-            let catName = (cats.first?["name"] as? String) ?? ""
-            let catSlug = (cats.first?["slug"] as? String) ?? ""
-            let chatroom = channel["chatroom"] as? [String: Any] ?? [:]
-            let chatroomID = (chatroom["id"] as? Int) ?? 0
-
-            out.append(KickLiveStreamItem(
-                id: id == 0 ? chID : id,
-                channelID: chID,
-                slug: slug,
-                username: username,
-                profilePic: pic,
-                title: title,
-                thumbnail: thumb,
-                category: catName,
-                categorySlug: catSlug,
-                viewers: viewers,
-                language: language,
-                chatroomID: chatroomID
-            ))
-        }
-        return out
-    }
-
-    func getCategories(limit: Int = 24) throws -> [KickCategoryItem] {
-        let resp = try performRequest(
-            "https://kick.com/api/v1/subcategories?limit=\(limit)",
-            headers: ["Accept": "application/json"]
-        )
-        return Self.parseCategories(data: resp.data)
-    }
-
-    static func parseCategories(data: Data) -> [KickCategoryItem] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let arr = root["data"] as? [[String: Any]] else {
-            return []
-        }
-        var out: [KickCategoryItem] = []
-        for raw in arr {
-            guard let id = raw["id"] as? Int,
-                  let name = raw["name"] as? String,
-                  let slug = raw["slug"] as? String else { continue }
-            let viewers = (raw["viewers"] as? Int) ?? 0
-            let banner = raw["banner"] as? [String: Any] ?? [:]
-            let thumb = (banner["src"] as? String) ?? (banner["url"] as? String) ?? ""
-            out.append(KickCategoryItem(id: id, name: name, slug: slug, viewers: viewers, thumbnail: thumb))
-        }
-        return out
-    }
-
-    // MARK: - Search
-
-    func search(query: String) throws -> KickSearchResult {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let q = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
-            return KickSearchResult(channels: [], livestreams: [], categories: [])
-        }
-        let resp = try performRequest(
-            "https://kick.com/api/search?searched_word=\(q)",
-            headers: ["Accept": "application/json"]
-        )
-        return Self.parseSearchResult(data: resp.data)
-    }
-
-    static func parseSearchResult(data: Data) -> KickSearchResult {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return KickSearchResult(channels: [], livestreams: [], categories: [])
-        }
-
-        var channels: [KickChannelInfo] = []
-        if let rawChs = root["channels"] as? [[String: Any]] {
-            for raw in rawChs {
-                guard let slug = raw["slug"] as? String, !slug.isEmpty else { continue }
-                let id = (raw["id"] as? Int) ?? 0
-                let user = raw["user"] as? [String: Any] ?? [:]
-                let username = (user["username"] as? String) ?? (raw["username"] as? String) ?? slug
-                let pic = (user["profile_pic"] as? String) ?? (user["profilePic"] as? String) ?? ""
-                let followers = (raw["followersCount"] as? Int) ?? (raw["followers_count"] as? Int) ?? 0
-                let isLive = (raw["is_live"] as? Bool) ?? (raw["livestream"] != nil && !(raw["livestream"] is NSNull))
-                let pb = (raw["playback_url"] as? String) ?? ""
-                channels.append(KickChannelInfo(
-                    id: id,
-                    slug: slug,
-                    username: username,
-                    profilePic: pic,
-                    followersCount: followers,
-                    bio: "",
-                    isLive: isLive,
-                    playbackURL: pb,
-                    liveTitle: "",
-                    liveViewers: 0,
-                    liveCategory: "",
-                    liveThumbnail: "",
-                    chatroomID: 0
-                ))
-            }
-        }
-
-        var categories: [KickCategoryItem] = []
-        if let rawCats = root["categories"] as? [[String: Any]] {
-            for raw in rawCats {
-                guard let id = raw["id"] as? Int,
-                      let name = raw["name"] as? String,
-                      let slug = raw["slug"] as? String else { continue }
-                categories.append(KickCategoryItem(
-                    id: id,
-                    name: name,
-                    slug: slug,
-                    viewers: (raw["viewers"] as? Int) ?? 0,
-                    thumbnail: ""
-                ))
-            }
-        }
-
-        var livestreams: [KickLiveStreamItem] = []
-        if let rawLives = root["livestreams"] as? [[String: Any]] {
-            for raw in rawLives {
-                let channel = raw["channel"] as? [String: Any] ?? [:]
-                let slug = (channel["slug"] as? String) ?? ""
-                guard !slug.isEmpty else { continue }
-                let id = (raw["id"] as? Int) ?? 0
-                let chID = (raw["channel_id"] as? Int) ?? (channel["id"] as? Int) ?? 0
-                let user = channel["user"] as? [String: Any] ?? [:]
-                let username = (user["username"] as? String) ?? slug
-                let title = (raw["session_title"] as? String) ?? "Canlı Yayın"
-                let viewers = (raw["viewer_count"] as? Int) ?? (raw["viewers"] as? Int) ?? 0
-                let thumbObj = raw["thumbnail"] as? [String: Any] ?? [:]
-                let thumb = (thumbObj["src"] as? String) ?? (thumbObj["url"] as? String) ?? ""
-                livestreams.append(KickLiveStreamItem(
-                    id: id == 0 ? chID : id,
-                    channelID: chID,
-                    slug: slug,
-                    username: username,
-                    profilePic: (user["profile_pic"] as? String) ?? "",
-                    title: title,
-                    thumbnail: thumb,
-                    category: "",
-                    categorySlug: "",
-                    viewers: viewers,
-                    language: (raw["language"] as? String) ?? "",
-                    chatroomID: 0
-                ))
-            }
-        }
-
-        return KickSearchResult(channels: channels, livestreams: livestreams, categories: categories)
-    }
-
-    // MARK: - Stream Extraction (VOD + Live + Clip)
+    // MARK: - VOD Stream Extraction
 
     func extractVODStream(slug: String, uuid: String, sourceHint: String) throws -> (masterURL: String, variants: [KickVariant]) {
         var masterURL = sourceHint.contains(".m3u8") ? sourceHint : ""
@@ -529,13 +276,6 @@ final class KickService {
         return try fetchAndParseMasterM3U8(masterURL)
     }
 
-    func extractLiveStream(playbackURL: String) throws -> (masterURL: String, variants: [KickVariant]) {
-        guard !playbackURL.isEmpty else {
-            throw KickServiceError.streamNotFound("Canlı yayın akış adresi bulunamadı.")
-        }
-        return try fetchAndParseMasterM3U8(playbackURL)
-    }
-
     func fetchAndParseMasterM3U8(_ masterURL: String) throws -> (masterURL: String, variants: [KickVariant]) {
         let mResp = try performRequest(masterURL, timeout: 12.0, retries: 3)
         guard let mText = String(data: mResp.data, encoding: .utf8), !mText.isEmpty else {
@@ -546,102 +286,5 @@ final class KickService {
             throw KickServiceError.streamNotFound("Geçerli HLS video varyantı bulunamadı.")
         }
         return (masterURL, variants)
-    }
-
-    // MARK: - Live Chat REST & Realtime Handshake
-
-    func fetchRecentChatMessages(channelID: Int) throws -> [KickChatMessage] {
-        guard channelID > 0 else { return [] }
-        let resp = try performRequest(
-            "https://kick.com/api/v2/channels/\(channelID)/messages",
-            headers: ["Accept": "application/json"],
-            timeout: 10.0,
-            retries: 1
-        )
-        return Self.parseChatMessages(data: resp.data)
-    }
-
-    static func parseChatMessages(data: Data) -> [KickChatMessage] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let dataObj = root["data"] as? [String: Any],
-              let arr = dataObj["messages"] as? [[String: Any]] else {
-            return []
-        }
-        var out: [KickChatMessage] = []
-        for raw in arr {
-            if let msg = parseSingleChatObject(raw) {
-                out.append(msg)
-            }
-        }
-        return out.reversed()
-    }
-
-    static func parseSingleChatObject(_ raw: [String: Any]) -> KickChatMessage? {
-        guard let id = raw["id"] as? String, !id.isEmpty,
-              let content = raw["content"] as? String else { return nil }
-        let sender = raw["sender"] as? [String: Any] ?? [:]
-        let username = (sender["username"] as? String) ?? "Kullanıcı"
-        let identity = sender["identity"] as? [String: Any] ?? [:]
-        let colorHex = (identity["color"] as? String) ?? "#53fc18"
-        let badgesArr = identity["badges"] as? [[String: Any]] ?? []
-        let badges = badgesArr.compactMap { ($0["text"] as? String) ?? ($0["type"] as? String) }
-        let createdAt = (raw["created_at"] as? String) ?? ""
-        return KickChatMessage(
-            id: id,
-            username: username,
-            colorHex: colorHex,
-            content: content,
-            badges: badges,
-            createdAt: createdAt,
-            segments: KickChatMessage.parseSegments(content)
-        )
-    }
-
-    func fetchRealtimeChatConnection(channelID: Int) throws -> (wsURL: String, token: String) {
-        let clientID = UUID().uuidString.lowercased()
-        let connPayload: [String: Any] = [
-            "client": ["id": clientID, "type": "web"],
-            "capabilities": [
-                "accepted_providers": [
-                    ["provider": "pusher"],
-                    ["provider": "centrifugo"]
-                ]
-            ]
-        ]
-        let connBody = try JSONSerialization.data(withJSONObject: connPayload)
-        let connResp = try performRequest(
-            "https://web.kick.com/api/v1/realtime/channels/\(channelID)/chat/connection",
-            method: "POST",
-            headers: ["Accept": "application/json", "Content-Type": "application/json"],
-            body: connBody,
-            timeout: 10.0,
-            retries: 1
-        )
-        var wsURL = "wss://realtime.us-east-1.platform.kick.com/connection/websocket"
-        if let root = try? JSONSerialization.jsonObject(with: connResp.data) as? [String: Any],
-           let dataObj = root["data"] as? [String: Any],
-           let conns = dataObj["connections"] as? [[String: Any]],
-           let first = conns.first,
-           let creds = first["credentials"] as? [String: Any],
-           let urlStr = creds["url"] as? String, !urlStr.isEmpty {
-            wsURL = urlStr
-        }
-
-        let authBody = try JSONSerialization.data(withJSONObject: ["client_id": clientID])
-        let authResp = try performRequest(
-            "https://web.kick.com/api/v1/realtime/auth/connection",
-            method: "POST",
-            headers: ["Accept": "application/json", "Content-Type": "application/json"],
-            body: authBody,
-            timeout: 10.0,
-            retries: 1
-        )
-        var token = ""
-        if let root = try? JSONSerialization.jsonObject(with: authResp.data) as? [String: Any],
-           let dataObj = root["data"] as? [String: Any],
-           let tok = dataObj["token"] as? String {
-            token = tok
-        }
-        return (wsURL, token)
     }
 }

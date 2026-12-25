@@ -153,14 +153,6 @@ struct KickChannelInfo: Identifiable, Hashable {
     let username: String
     let profilePic: String
     let followersCount: Int
-    let bio: String
-    let isLive: Bool
-    let playbackURL: String
-    let liveTitle: String
-    let liveViewers: Int
-    let liveCategory: String
-    let liveThumbnail: String
-    let chatroomID: Int
 }
 
 struct KickVODItem: Identifiable, Hashable {
@@ -176,54 +168,6 @@ struct KickVODItem: Identifiable, Hashable {
     let source: String
 }
 
-struct KickLiveStreamItem: Identifiable, Hashable {
-    let id: Int
-    let channelID: Int
-    let slug: String
-    let username: String
-    let profilePic: String
-    let title: String
-    let thumbnail: String
-    let category: String
-    let categorySlug: String
-    let viewers: Int
-    let language: String
-    let chatroomID: Int
-}
-
-struct KickCategoryItem: Identifiable, Hashable {
-    let id: Int
-    let name: String
-    let slug: String
-    let viewers: Int
-    let thumbnail: String
-}
-
-struct KickClipItem: Identifiable, Hashable {
-    let id: String
-    let title: String
-    let thumbnail: String
-    let videoURL: String
-    let durationSec: Int
-    let views: Int
-    let createdAt: String
-    let channelSlug: String
-}
-
-struct KickFavoriteChannel: Identifiable, Codable, Hashable {
-    var id: String { slug }
-    let slug: String
-    let username: String
-    let channelID: Int
-    let profilePic: String
-}
-
-struct KickSearchResult {
-    let channels: [KickChannelInfo]
-    let livestreams: [KickLiveStreamItem]
-    let categories: [KickCategoryItem]
-}
-
 struct KickVariant: Identifiable, Hashable {
     var id: String { "\(label)_\(bandwidth)_\(url)" }
     let label: String
@@ -237,10 +181,7 @@ struct KickStreamResult: Identifiable {
     let id = UUID()
     let uuid: String
     let channelSlug: String
-    let channelID: Int
-    let chatroomID: Int
     let title: String
-    let isLive: Bool
     let masterURL: String
     let proxyURL: URL
     let sessionID: String
@@ -261,66 +202,6 @@ struct KickWatchHistoryEntry: Identifiable, Hashable {
     let duration: Int
     let views: Int
     let updatedAt: Int
-}
-
-enum KickChatSegment: Hashable {
-    case text(String)
-    case emote(id: String, name: String)
-}
-
-struct KickChatMessage: Identifiable, Hashable {
-    let id: String
-    let username: String
-    let colorHex: String
-    let content: String
-    let badges: [String]
-    let createdAt: String
-    let segments: [KickChatSegment]
-
-    static func parseSegments(_ content: String) -> [KickChatSegment] {
-        guard content.contains("[emote:") else {
-            return [.text(content)]
-        }
-        guard let re = try? NSRegularExpression(pattern: #"\[emote:(\d+):([^\]]+)\]"#) else {
-            return [.text(content)]
-        }
-        let ns = content as NSString
-        let matches = re.matches(in: content, range: NSRange(location: 0, length: ns.length))
-        if matches.isEmpty { return [.text(content)] }
-
-        var out: [KickChatSegment] = []
-        var cursor = 0
-        for m in matches {
-            let full = m.range(at: 0)
-            if full.location > cursor {
-                let piece = ns.substring(with: NSRange(location: cursor, length: full.location - cursor))
-                if !piece.isEmpty { out.append(.text(piece)) }
-            }
-            let eid = ns.substring(with: m.range(at: 1))
-            let ename = ns.substring(with: m.range(at: 2))
-            out.append(.emote(id: eid, name: ename))
-            cursor = full.location + full.length
-        }
-        if cursor < ns.length {
-            let tail = ns.substring(from: cursor)
-            if !tail.isEmpty { out.append(.text(tail)) }
-        }
-        return out
-    }
-}
-
-extension Color {
-    init(kickHex: String, fallback: Color = KickTheme.kickGreen) {
-        let hex = kickHex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        guard hex.count == 6, let intVal = UInt64(hex, radix: 16) else {
-            self = fallback
-            return
-        }
-        let r = Double((intVal >> 16) & 0xFF) / 255.0
-        let g = Double((intVal >> 8) & 0xFF) / 255.0
-        let b = Double(intVal & 0xFF) / 255.0
-        self.init(red: r, green: g, blue: b)
-    }
 }
 
 // MARK: - HLS Parsing Helpers (Pure & Testable)
@@ -381,7 +262,7 @@ enum KickHLSParser {
         let normalized = html.replacingOccurrences(of: "\\/", with: "/")
         let matches = kickAllRegexMatches(#"https?://[^\s"'\\<>]+\.m3u8[^\s"'\\<>]*"#, in: normalized)
         for m in matches {
-            if m.contains("stream.kick.com") || m.contains("master.m3u8") || m.contains("live-video.net") {
+            if m.contains("stream.kick.com") || m.contains("master.m3u8") {
                 return m
             }
         }
@@ -389,7 +270,7 @@ enum KickHLSParser {
     }
 }
 
-// MARK: - KickWatchHistoryStore (Compatible with Mac/Windows UserDefaults Schema)
+// MARK: - KickWatchHistoryStore (Mac/Windows UserDefaults Schema)
 
 final class KickWatchHistoryStore {
     static let shared = KickWatchHistoryStore()
@@ -398,7 +279,6 @@ final class KickWatchHistoryStore {
     private let histKey = "KickIzle.WatchHistory.v1"
     private let qualityKey = "KickIzle.PreferredQuality.v1"
     private let syncCodeKey = "KickIzle.SyncCode.v1"
-    private let favoritesKey = "KickIzle.FavoriteChannels.v1"
 
     static let qualityOptions: [(value: String, label: String)] = [
         ("1080p60", "1080p60 (Ham)"),
@@ -562,46 +442,6 @@ final class KickWatchHistoryStore {
         lock.unlock()
         KickCloudSyncService.shared.onCodeChanged()
         return filtered
-    }
-
-    // MARK: Favorite Channels
-
-    func getFavorites() -> [KickFavoriteChannel] {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let data = UserDefaults.standard.data(forKey: favoritesKey),
-              let decoded = try? JSONDecoder().decode([KickFavoriteChannel].self, from: data) else {
-            return [
-                KickFavoriteChannel(slug: "hype", username: "Hype", channelID: kKickDefaultChannelID, profilePic: "")
-            ]
-        }
-        return decoded
-    }
-
-    func isFavorite(slug: String) -> Bool {
-        let lower = slug.lowercased()
-        return getFavorites().contains { $0.slug.lowercased() == lower }
-    }
-
-    func toggleFavorite(_ channel: KickFavoriteChannel) {
-        lock.lock()
-        var current: [KickFavoriteChannel]
-        if let data = UserDefaults.standard.data(forKey: favoritesKey),
-           let decoded = try? JSONDecoder().decode([KickFavoriteChannel].self, from: data) {
-            current = decoded
-        } else {
-            current = [KickFavoriteChannel(slug: "hype", username: "Hype", channelID: kKickDefaultChannelID, profilePic: "")]
-        }
-        let lower = channel.slug.lowercased()
-        if let idx = current.firstIndex(where: { $0.slug.lowercased() == lower }) {
-            current.remove(at: idx)
-        } else {
-            current.insert(channel, at: 0)
-        }
-        if let encoded = try? JSONEncoder().encode(current) {
-            UserDefaults.standard.set(encoded, forKey: favoritesKey)
-        }
-        lock.unlock()
     }
 }
 

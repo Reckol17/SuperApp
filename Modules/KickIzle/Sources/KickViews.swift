@@ -65,13 +65,7 @@ private struct KickRemoteImage: View {
     }
 }
 
-// MARK: - Shared Playback Launcher Coordinator
-
-enum KickPlaybackTarget {
-    case vod(KickVODItem)
-    case live(slug: String, channelID: Int, chatroomID: Int, title: String, playbackURLHint: String)
-    case clip(KickClipItem)
-}
+// MARK: - VOD Playback Launcher Coordinator
 
 final class KickPlaybackCoordinator: ObservableObject {
     @Published var isExtracting = false
@@ -79,12 +73,12 @@ final class KickPlaybackCoordinator: ObservableObject {
     @Published var errorMessage: String?
     @Published var activeStream: KickStreamResult?
 
-    private var lastTarget: KickPlaybackTarget?
+    private var lastVOD: KickVODItem?
     private var extractionGeneration = 0
     private var timeoutWorkItem: DispatchWorkItem?
 
-    func launch(_ target: KickPlaybackTarget) {
-        lastTarget = target
+    func launch(vod: KickVODItem) {
+        lastVOD = vod
         extractionGeneration &+= 1
         let myGen = extractionGeneration
         errorMessage = nil
@@ -105,153 +99,55 @@ final class KickPlaybackCoordinator: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             do {
-                let result: KickStreamResult
-                switch target {
-                case .vod(let vod):
-                    DispatchQueue.main.async {
-                        guard self.extractionGeneration == myGen else { return }
-                        self.extractStage = "2/3 Akış/Proxy hazırlanıyor"
-                    }
-                    let extracted = try KickService.shared.extractVODStream(
-                        slug: vod.channelSlug,
-                        uuid: vod.uuid,
-                        sourceHint: vod.source
-                    )
-                    guard KickLocalProxyServer.shared.ensureRunning() else {
-                        throw KickServiceError.networkFailure("Yerel HLS proxy başlatılamadı.")
-                    }
-                    let chosen = KickHLSParser.chooseVariant(from: extracted.variants, preferredQuality: preferredQuality)
-                    let sid = KickLocalProxyServer.shared.registerSession(
-                        variants: extracted.variants,
-                        chosen: chosen,
-                        directMediaURL: extracted.variants.isEmpty ? extracted.masterURL : nil
-                    )
-                    guard let proxyURL = KickLocalProxyServer.shared.masterURL(for: sid) else {
-                        throw KickServiceError.networkFailure("Proxy URL oluşturulamadı.")
-                    }
-                    let resumeSec = KickWatchHistoryStore.shared.getResumeSeconds(watchKey: vod.uuid)
-                    let meta: [String: Any] = [
-                        "uuid": vod.uuid,
-                        "channel_slug": vod.channelSlug,
-                        "title": vod.title,
-                        "thumbnail": vod.thumbnail,
-                        "created_at": vod.createdAt,
-                        "category": vod.category,
-                        "duration": vod.durationSec,
-                        "views": vod.views
-                    ]
-                    KickWatchHistoryStore.shared.saveProgress(
-                        watchKey: vod.uuid,
-                        position: max(10, resumeSec),
-                        duration: vod.durationSec,
-                        meta: meta
-                    )
-                    result = KickStreamResult(
-                        uuid: vod.uuid,
-                        channelSlug: vod.channelSlug,
-                        channelID: 0,
-                        chatroomID: 0,
-                        title: vod.title,
-                        isLive: false,
-                        masterURL: extracted.masterURL,
-                        proxyURL: proxyURL,
-                        sessionID: sid,
-                        variants: extracted.variants,
-                        chosenLabel: chosen?.label ?? preferredQuality,
-                        meta: meta
-                    )
-
-                case .live(let slug, let knownChID, let knownChatID, let titleHint, let pbHint):
-                    var pbURL = pbHint
-                    var chID = knownChID
-                    var chatID = knownChatID
-                    var resolvedTitle = titleHint
-                    if pbURL.isEmpty || chID <= 0 || chatID <= 0 {
-                        let info = try KickService.shared.getChannelInfo(slug: slug)
-                        if !info.isLive && info.playbackURL.isEmpty {
-                            throw KickServiceError.streamNotFound("\(info.username) şu an canlı yayında değil.")
-                        }
-                        pbURL = info.playbackURL
-                        chID = info.id
-                        chatID = info.chatroomID > 0 ? info.chatroomID : info.id
-                        if !info.liveTitle.isEmpty { resolvedTitle = info.liveTitle }
-                    }
-                    DispatchQueue.main.async {
-                        guard self.extractionGeneration == myGen else { return }
-                        self.extractStage = "2/3 Akış/Proxy hazırlanıyor"
-                    }
-                    let extracted = try KickService.shared.extractLiveStream(playbackURL: pbURL)
-                    guard KickLocalProxyServer.shared.ensureRunning() else {
-                        throw KickServiceError.networkFailure("Yerel HLS proxy başlatılamadı.")
-                    }
-                    let chosen = KickHLSParser.chooseVariant(from: extracted.variants, preferredQuality: preferredQuality)
-                    let sid = KickLocalProxyServer.shared.registerSession(
-                        variants: extracted.variants,
-                        chosen: chosen,
-                        directMediaURL: extracted.variants.isEmpty ? extracted.masterURL : nil
-                    )
-                    guard let proxyURL = KickLocalProxyServer.shared.masterURL(for: sid) else {
-                        throw KickServiceError.networkFailure("Proxy URL oluşturulamadı.")
-                    }
-                    result = KickStreamResult(
-                        uuid: "live_\(slug)",
-                        channelSlug: slug,
-                        channelID: chID,
-                        chatroomID: chatID,
-                        title: resolvedTitle.isEmpty ? slug : resolvedTitle,
-                        isLive: true,
-                        masterURL: extracted.masterURL,
-                        proxyURL: proxyURL,
-                        sessionID: sid,
-                        variants: extracted.variants,
-                        chosenLabel: chosen?.label ?? preferredQuality,
-                        meta: [:]
-                    )
-
-                case .clip(let clip):
-                    DispatchQueue.main.async {
-                        guard self.extractionGeneration == myGen else { return }
-                        self.extractStage = "2/3 Akış/Proxy hazırlanıyor"
-                    }
-                    guard KickLocalProxyServer.shared.ensureRunning() else {
-                        throw KickServiceError.networkFailure("Yerel HLS proxy başlatılamadı.")
-                    }
-                    let proxyURL: URL
-                    let sid: String
-                    if clip.videoURL.contains(".m3u8") {
-                        let extracted = try KickService.shared.fetchAndParseMasterM3U8(clip.videoURL)
-                        let chosen = KickHLSParser.chooseVariant(from: extracted.variants, preferredQuality: preferredQuality)
-                        sid = KickLocalProxyServer.shared.registerSession(
-                            variants: extracted.variants,
-                            chosen: chosen,
-                            directMediaURL: extracted.variants.isEmpty ? clip.videoURL : nil
-                        )
-                        guard let u = KickLocalProxyServer.shared.masterURL(for: sid) else {
-                            throw KickServiceError.networkFailure("Proxy URL oluşturulamadı.")
-                        }
-                        proxyURL = u
-                    } else {
-                        sid = "clip_\(clip.id)"
-                        guard let u = URL(string: KickLocalProxyServer.shared.proxySegmentURL(for: clip.videoURL, route: "seg.mp4")) else {
-                            throw KickServiceError.invalidURL
-                        }
-                        proxyURL = u
-                    }
-                    result = KickStreamResult(
-                        uuid: clip.id,
-                        channelSlug: clip.channelSlug,
-                        channelID: 0,
-                        chatroomID: 0,
-                        title: clip.title,
-                        isLive: false,
-                        masterURL: clip.videoURL,
-                        proxyURL: proxyURL,
-                        sessionID: sid,
-                        variants: [],
-                        chosenLabel: "Klip",
-                        meta: ["duration": clip.durationSec]
-                    )
+                DispatchQueue.main.async {
+                    guard self.extractionGeneration == myGen else { return }
+                    self.extractStage = "2/3 Akış/Proxy hazırlanıyor"
                 }
+                let extracted = try KickService.shared.extractVODStream(
+                    slug: vod.channelSlug,
+                    uuid: vod.uuid,
+                    sourceHint: vod.source
+                )
+                guard KickLocalProxyServer.shared.ensureRunning() else {
+                    throw KickServiceError.networkFailure("Yerel HLS proxy başlatılamadı.")
+                }
+                let chosen = KickHLSParser.chooseVariant(from: extracted.variants, preferredQuality: preferredQuality)
+                let sid = KickLocalProxyServer.shared.registerSession(
+                    variants: extracted.variants,
+                    chosen: chosen,
+                    directMediaURL: extracted.variants.isEmpty ? extracted.masterURL : nil
+                )
+                guard let proxyURL = KickLocalProxyServer.shared.masterURL(for: sid) else {
+                    throw KickServiceError.networkFailure("Proxy URL oluşturulamadı.")
+                }
+                let resumeSec = KickWatchHistoryStore.shared.getResumeSeconds(watchKey: vod.uuid)
+                let meta: [String: Any] = [
+                    "uuid": vod.uuid,
+                    "channel_slug": vod.channelSlug,
+                    "title": vod.title,
+                    "thumbnail": vod.thumbnail,
+                    "created_at": vod.createdAt,
+                    "category": vod.category,
+                    "duration": vod.durationSec,
+                    "views": vod.views
+                ]
+                KickWatchHistoryStore.shared.saveProgress(
+                    watchKey: vod.uuid,
+                    position: max(10, resumeSec),
+                    duration: vod.durationSec,
+                    meta: meta
+                )
+                let result = KickStreamResult(
+                    uuid: vod.uuid,
+                    channelSlug: vod.channelSlug,
+                    title: vod.title,
+                    masterURL: extracted.masterURL,
+                    proxyURL: proxyURL,
+                    sessionID: sid,
+                    variants: extracted.variants,
+                    chosenLabel: chosen?.label ?? preferredQuality,
+                    meta: meta
+                )
 
                 DispatchQueue.main.async {
                     guard self.extractionGeneration == myGen else { return }
@@ -272,8 +168,8 @@ final class KickPlaybackCoordinator: ObservableObject {
     }
 
     func retryLast() {
-        guard let t = lastTarget else { return }
-        launch(t)
+        guard let vod = lastVOD else { return }
+        launch(vod: vod)
     }
 
     func cancel() {
@@ -284,42 +180,22 @@ final class KickPlaybackCoordinator: ObservableObject {
     }
 }
 
-// MARK: - Root Tab View
+// MARK: - Root View (Direct Hype VOD Screen — Mac KickIzle Parity)
 
 struct KickRootView: View {
     let onExit: () -> Void
 
     @StateObject private var coordinator = KickPlaybackCoordinator()
-    @State private var selectedTab = 0
     @State private var historyTick = 0
 
     var body: some View {
         ZStack {
-            TabView(selection: $selectedTab) {
-                NavigationStack {
-                    KickHypeHomeView(
-                        coordinator: coordinator,
-                        historyTick: $historyTick,
-                        onExit: onExit
-                    )
-                }
-                .tabItem { Label("Hype VOD", systemImage: "play.rectangle.fill") }
-                .tag(0)
-
-                NavigationStack {
-                    KickLiveExploreView(coordinator: coordinator)
-                }
-                .tabItem { Label("Canlı", systemImage: "dot.radiowaves.left.and.right") }
-                .tag(1)
-
-                NavigationStack {
-                    KickSearchFavoritesView(
-                        coordinator: coordinator,
-                        historyTick: $historyTick
-                    )
-                }
-                .tabItem { Label("Ara & Takip", systemImage: "magnifyingglass") }
-                .tag(2)
+            NavigationStack {
+                KickHypeHomeView(
+                    coordinator: coordinator,
+                    historyTick: $historyTick,
+                    onExit: onExit
+                )
             }
             .tint(KickTheme.kickGreen)
             .preferredColorScheme(.dark)
@@ -373,7 +249,7 @@ struct KickRootView: View {
     }
 }
 
-// MARK: - Tab 1: Hype VOD Home (100% Parity with Mac KickIzle)
+// MARK: - Hype VOD Home
 
 private struct KickHypeHomeView: View {
     @ObservedObject var coordinator: KickPlaybackCoordinator
@@ -403,11 +279,7 @@ private struct KickHypeHomeView: View {
             LazyVStack(alignment: .leading, spacing: 16) {
                 channelHeaderCard
 
-                if let ch = channel, ch.isLive {
-                    liveNowBanner(ch)
-                }
-
-                // Controls row: Search + Quality + Sync status
+                // Controls row: Search + Quality + Sync status + Refresh
                 VStack(spacing: 10) {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
@@ -509,7 +381,7 @@ private struct KickHypeHomeView: View {
                                         vod: matched,
                                         position: entry.position,
                                         showDelete: true,
-                                        onPlay: { coordinator.launch(.vod(matched)) },
+                                        onPlay: { coordinator.launch(vod: matched) },
                                         onClearHistory: {
                                             KickWatchHistoryStore.shared.clearItem(watchKey: entry.uuid)
                                             refreshHistory()
@@ -535,13 +407,11 @@ private struct KickHypeHomeView: View {
                     }
 
                     if isLoading && vods.isEmpty {
-                        VStack(spacing: 10) {
-                            ProgressView("1/3 Kanal/API yükleniyor...")
-                                .tint(KickTheme.kickGreen)
-                                .foregroundColor(.white)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 40)
+                        ProgressView("1/3 Kanal/API yükleniyor...")
+                            .tint(KickTheme.kickGreen)
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 40)
                     } else if let err = loadError, vods.isEmpty {
                         VStack(spacing: 12) {
                             Image(systemName: "wifi.exclamationmark")
@@ -571,7 +441,7 @@ private struct KickHypeHomeView: View {
                                 vod: vod,
                                 position: pos,
                                 showDelete: false,
-                                onPlay: { coordinator.launch(.vod(vod)) },
+                                onPlay: { coordinator.launch(vod: vod) },
                                 onClearHistory: nil
                             )
                         }
@@ -647,40 +517,6 @@ private struct KickHypeHomeView: View {
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.08), lineWidth: 1))
     }
 
-    private func liveNowBanner(_ ch: KickChannelInfo) -> some View {
-        Button {
-            coordinator.launch(.live(
-                slug: ch.slug,
-                channelID: ch.id,
-                chatroomID: ch.chatroomID,
-                title: ch.liveTitle.isEmpty ? ch.username : ch.liveTitle,
-                playbackURLHint: ch.playbackURL
-            ))
-        } label: {
-            HStack(spacing: 12) {
-                Circle().fill(Color.red).frame(width: 10, height: 10)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("ŞU AN CANLI • \(kickFormatViews(ch.liveViewers)) izleyici")
-                        .font(.caption.weight(.black))
-                        .foregroundColor(.red)
-                    Text(ch.liveTitle.isEmpty ? "\(ch.username) canlı yayında!" : ch.liveTitle)
-                        .font(.subheadline.bold())
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                }
-                Spacer()
-                Image(systemName: "play.fill")
-                    .foregroundColor(.black)
-                    .padding(8)
-                    .background(KickTheme.kickGreen, in: Circle())
-            }
-            .padding(12)
-            .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.red.opacity(0.45), lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-    }
-
     private func refreshHistory() {
         resumeEntries = KickWatchHistoryStore.shared.getResumeEntries(limit: 6)
         preferredQuality = KickWatchHistoryStore.shared.getPreferredQuality()
@@ -712,483 +548,7 @@ private struct KickHypeHomeView: View {
     }
 }
 
-// MARK: - Tab 2: Live Streams & Categories
-
-private struct KickLiveExploreView: View {
-    @ObservedObject var coordinator: KickPlaybackCoordinator
-
-    @State private var livestreams: [KickLiveStreamItem] = []
-    @State private var categories: [KickCategoryItem] = []
-    @State private var selectedCategorySlug: String?
-    @State private var isLoading = false
-    @State private var errorMsg: String?
-
-    private var filteredStreams: [KickLiveStreamItem] {
-        guard let slug = selectedCategorySlug, !slug.isEmpty else { return livestreams }
-        return livestreams.filter {
-            $0.categorySlug.lowercased() == slug.lowercased() ||
-            $0.category.lowercased() == slug.lowercased()
-        }
-    }
-
-    var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                // Category filter chips
-                if !categories.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            categoryChip(title: "Tümü (TR)", slug: nil)
-                            ForEach(categories.prefix(18)) { cat in
-                                categoryChip(title: cat.name, slug: cat.slug)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                }
-
-                if isLoading && livestreams.isEmpty {
-                    ProgressView("Canlı yayınlar yükleniyor...")
-                        .tint(KickTheme.kickGreen)
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 44)
-                } else if let err = errorMsg, livestreams.isEmpty {
-                    VStack(spacing: 12) {
-                        Text(err).font(.footnote).foregroundColor(.white.opacity(0.85))
-                        Button("Tekrar Dene") { loadLive() }
-                            .buttonStyle(.borderedProminent)
-                            .tint(KickTheme.kickGreen)
-                            .foregroundColor(.black)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 36)
-                } else if filteredStreams.isEmpty {
-                    Text("Bu kategoride öne çıkan canlı TR yayını yok.")
-                        .font(.subheadline)
-                        .foregroundColor(KickTheme.muted)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 36)
-                } else {
-                    ForEach(filteredStreams) { live in
-                        KickLiveStreamCardView(stream: live) {
-                            coordinator.launch(.live(
-                                slug: live.slug,
-                                channelID: live.channelID,
-                                chatroomID: live.chatroomID,
-                                title: live.title,
-                                playbackURLHint: ""
-                            ))
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                }
-            }
-            .padding(.vertical, 12)
-        }
-        .background(KickTheme.bg.ignoresSafeArea())
-        .navigationTitle("Canlı Yayınlar")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { loadLive() } label: {
-                    Image(systemName: "arrow.clockwise").foregroundColor(KickTheme.kickGreen)
-                }
-            }
-        }
-        .refreshable { loadLive() }
-        .onAppear {
-            if livestreams.isEmpty && !isLoading { loadLive() }
-        }
-    }
-
-    private func categoryChip(title: String, slug: String?) -> some View {
-        let selected = (selectedCategorySlug == slug)
-        return Button {
-            selectedCategorySlug = slug
-        } label: {
-            Text(title)
-                .font(.caption.bold())
-                .foregroundColor(selected ? .black : .white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(selected ? KickTheme.kickGreen : KickTheme.panel, in: Capsule())
-                .overlay(Capsule().stroke(Color.white.opacity(selected ? 0 : 0.1), lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func loadLive() {
-        isLoading = true
-        errorMsg = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            let cats = (try? KickService.shared.getCategories(limit: 24)) ?? []
-            do {
-                let lives = try KickService.shared.getFeaturedLivestreams(language: "tr")
-                DispatchQueue.main.async {
-                    self.categories = cats
-                    self.livestreams = lives
-                    self.isLoading = false
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.categories = cats
-                    self.isLoading = false
-                    self.errorMsg = error.localizedDescription
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Tab 3: Search & Favorite Channels
-
-private struct KickSearchFavoritesView: View {
-    @ObservedObject var coordinator: KickPlaybackCoordinator
-    @Binding var historyTick: Int
-
-    @State private var query = ""
-    @State private var favorites: [KickFavoriteChannel] = KickWatchHistoryStore.shared.getFavorites()
-    @State private var searchResult: KickSearchResult?
-    @State private var isSearching = false
-    @State private var searchError: String?
-
-    var body: some View {
-        List {
-            Section {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundColor(KickTheme.muted)
-                    TextField("Kanal adı veya slug ara (ör. elraenn)", text: $query)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.search)
-                        .onSubmit { runSearch() }
-                    if isSearching {
-                        ProgressView().tint(KickTheme.kickGreen)
-                    } else if !query.isEmpty {
-                        Button("Ara") { runSearch() }
-                            .font(.caption.bold())
-                            .foregroundColor(KickTheme.kickGreen)
-                    }
-                }
-            }
-            .listRowBackground(KickTheme.panel)
-
-            if let err = searchError {
-                Section {
-                    Text(err).font(.caption).foregroundColor(.orange)
-                }
-                .listRowBackground(KickTheme.panel)
-            }
-
-            if let res = searchResult {
-                if !res.channels.isEmpty {
-                    Section("Kanallar") {
-                        ForEach(res.channels.prefix(12)) { ch in
-                            NavigationLink {
-                                KickChannelDetailView(
-                                    slug: ch.slug,
-                                    coordinator: coordinator,
-                                    historyTick: $historyTick
-                                )
-                            } label: {
-                                HStack(spacing: 10) {
-                                    KickRemoteImage(urlString: ch.profilePic)
-                                        .frame(width: 38, height: 38)
-                                        .clipShape(Circle())
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(ch.username)
-                                                .font(.subheadline.bold())
-                                                .foregroundColor(.white)
-                                            if ch.isLive {
-                                                Text("CANLI")
-                                                    .font(.system(size: 9, weight: .black))
-                                                    .foregroundColor(.white)
-                                                    .padding(.horizontal, 5)
-                                                    .padding(.vertical, 1)
-                                                    .background(Color.red, in: Capsule())
-                                            }
-                                        }
-                                        Text("\(kickFormatViews(ch.followersCount)) takipçi • @\(ch.slug)")
-                                            .font(.caption)
-                                            .foregroundColor(KickTheme.muted)
-                                    }
-                                }
-                            }
-                            .listRowBackground(KickTheme.card)
-                        }
-                    }
-                }
-            }
-
-            Section("Favori / Takip Kanalları") {
-                if favorites.isEmpty {
-                    Text("Henüz favori kanal eklenmedi.")
-                        .font(.caption)
-                        .foregroundColor(KickTheme.muted)
-                        .listRowBackground(KickTheme.card)
-                } else {
-                    ForEach(favorites) { fav in
-                        NavigationLink {
-                            KickChannelDetailView(
-                                slug: fav.slug,
-                                coordinator: coordinator,
-                                historyTick: $historyTick
-                            )
-                        } label: {
-                            HStack(spacing: 10) {
-                                KickRemoteImage(urlString: fav.profilePic)
-                                    .frame(width: 36, height: 36)
-                                    .clipShape(Circle())
-                                    .overlay(Circle().stroke(KickTheme.kickGreen.opacity(0.6), lineWidth: 1))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(fav.username)
-                                        .font(.subheadline.bold())
-                                        .foregroundColor(.white)
-                                    Text("kick.com/\(fav.slug)")
-                                        .font(.caption)
-                                        .foregroundColor(KickTheme.muted)
-                                }
-                                Spacer()
-                                Image(systemName: "star.fill")
-                                    .font(.caption)
-                                    .foregroundColor(KickTheme.kickGreen)
-                            }
-                        }
-                        .listRowBackground(KickTheme.card)
-                    }
-                }
-            }
-        }
-        .scrollContentBackground(.hidden)
-        .background(KickTheme.bg.ignoresSafeArea())
-        .navigationTitle("Ara & Takip")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            favorites = KickWatchHistoryStore.shared.getFavorites()
-        }
-    }
-
-    private func runSearch() {
-        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return }
-        isSearching = true
-        searchError = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                let res = try KickService.shared.search(query: q)
-                DispatchQueue.main.async {
-                    self.searchResult = res
-                    self.isSearching = false
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.searchError = error.localizedDescription
-                    self.isSearching = false
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Channel Detail View (Live + VODs + Clips + Favorite Toggle)
-
-private struct KickChannelDetailView: View {
-    let slug: String
-    @ObservedObject var coordinator: KickPlaybackCoordinator
-    @Binding var historyTick: Int
-
-    @State private var info: KickChannelInfo?
-    @State private var vods: [KickVODItem] = []
-    @State private var clips: [KickClipItem] = []
-    @State private var segment = 0 // 0 = VODs, 1 = Clips
-    @State private var isLoading = true
-    @State private var errorMsg: String?
-    @State private var isFav = false
-
-    var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                if let ch = info {
-                    HStack(spacing: 12) {
-                        KickRemoteImage(urlString: ch.profilePic)
-                            .frame(width: 52, height: 52)
-                            .clipShape(Circle())
-                            .overlay(Circle().stroke(KickTheme.kickGreen, lineWidth: 2))
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(ch.username).font(.title3.bold()).foregroundColor(.white)
-                            Text("\(kickFormatViews(ch.followersCount)) takipçi • @\(ch.slug)")
-                                .font(.caption)
-                                .foregroundColor(KickTheme.muted)
-                        }
-                        Spacer()
-                        Button {
-                            let fav = KickFavoriteChannel(
-                                slug: ch.slug,
-                                username: ch.username,
-                                channelID: ch.id,
-                                profilePic: ch.profilePic
-                            )
-                            KickWatchHistoryStore.shared.toggleFavorite(fav)
-                            isFav = KickWatchHistoryStore.shared.isFavorite(slug: ch.slug)
-                        } label: {
-                            Image(systemName: isFav ? "star.fill" : "star")
-                                .font(.title3)
-                                .foregroundColor(isFav ? KickTheme.kickGreen : .white)
-                                .padding(8)
-                                .background(KickTheme.panel, in: Circle())
-                        }
-                    }
-                    .padding(12)
-                    .background(KickTheme.card, in: RoundedRectangle(cornerRadius: 14))
-
-                    if ch.isLive {
-                        Button {
-                            coordinator.launch(.live(
-                                slug: ch.slug,
-                                channelID: ch.id,
-                                chatroomID: ch.chatroomID,
-                                title: ch.liveTitle.isEmpty ? ch.username : ch.liveTitle,
-                                playbackURLHint: ch.playbackURL
-                            ))
-                        } label: {
-                            HStack {
-                                Circle().fill(Color.red).frame(width: 10, height: 10)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("CANLI YAYIN • \(kickFormatViews(ch.liveViewers)) izleyici")
-                                        .font(.caption.bold())
-                                        .foregroundColor(.red)
-                                    Text(ch.liveTitle.isEmpty ? "Canlı yayını izle" : ch.liveTitle)
-                                        .font(.subheadline.bold())
-                                        .foregroundColor(.white)
-                                        .lineLimit(2)
-                                }
-                                Spacer()
-                                Image(systemName: "play.fill")
-                                    .foregroundColor(.black)
-                                    .padding(8)
-                                    .background(KickTheme.kickGreen, in: Circle())
-                            }
-                            .padding(12)
-                            .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.red.opacity(0.45), lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                Picker("Bölüm", selection: $segment) {
-                    Text("Geçmiş Yayınlar (\(vods.count))").tag(0)
-                    Text("Klipler (\(clips.count))").tag(1)
-                }
-                .pickerStyle(.segmented)
-
-                if isLoading {
-                    ProgressView("Kanal yükleniyor...")
-                        .tint(KickTheme.kickGreen)
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 32)
-                } else if let err = errorMsg {
-                    VStack(spacing: 10) {
-                        Text(err).font(.footnote).foregroundColor(.white)
-                        Button("Tekrar Dene") { loadChannel() }
-                            .buttonStyle(.borderedProminent)
-                            .tint(KickTheme.kickGreen)
-                            .foregroundColor(.black)
-                    }
-                    .frame(maxWidth: .infinity)
-                } else if segment == 0 {
-                    if vods.isEmpty {
-                        Text("Geçmiş yayın bulunamadı.")
-                            .font(.subheadline)
-                            .foregroundColor(KickTheme.muted)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 24)
-                    } else {
-                        ForEach(vods) { vod in
-                            let pos = KickWatchHistoryStore.shared.entryFor(watchKey: vod.uuid)?.position ?? 0
-                            KickVODCardView(
-                                vod: vod,
-                                position: pos,
-                                showDelete: false,
-                                onPlay: { coordinator.launch(.vod(vod)) },
-                                onClearHistory: nil
-                            )
-                        }
-                    }
-                } else {
-                    if clips.isEmpty {
-                        Text("Klip bulunamadı.")
-                            .font(.subheadline)
-                            .foregroundColor(KickTheme.muted)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 24)
-                    } else {
-                        ForEach(clips) { clip in
-                            Button {
-                                coordinator.launch(.clip(clip))
-                            } label: {
-                                HStack(spacing: 12) {
-                                    KickRemoteImage(urlString: clip.thumbnail)
-                                        .frame(width: 120, height: 68)
-                                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(clip.title)
-                                            .font(.subheadline.bold())
-                                            .foregroundColor(.white)
-                                            .lineLimit(2)
-                                        Text("\(kickFormatDuration(clip.durationSec)) • \(kickFormatViews(clip.views)) izlenme")
-                                            .font(.caption)
-                                            .foregroundColor(KickTheme.muted)
-                                    }
-                                    Spacer()
-                                }
-                                .padding(10)
-                                .background(KickTheme.card, in: RoundedRectangle(cornerRadius: 12))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-            .padding(16)
-        }
-        .background(KickTheme.bg.ignoresSafeArea())
-        .navigationTitle(info?.username ?? slug)
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            isFav = KickWatchHistoryStore.shared.isFavorite(slug: slug)
-            loadChannel()
-        }
-    }
-
-    private func loadChannel() {
-        isLoading = true
-        errorMsg = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                let ch = try KickService.shared.getChannelInfo(slug: slug)
-                let fetchedVods = (try? KickService.shared.getChannelVideos(channelID: ch.id, slug: ch.slug)) ?? []
-                let fetchedClips = (try? KickService.shared.getChannelClips(slug: ch.slug)) ?? []
-                DispatchQueue.main.async {
-                    self.info = ch
-                    self.vods = fetchedVods
-                    self.clips = fetchedClips
-                    self.isLoading = false
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    self.errorMsg = error.localizedDescription
-                    self.isLoading = false
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Cards
+// MARK: - VOD Card
 
 private struct KickVODCardView: View {
     let vod: KickVODItem
@@ -1214,7 +574,6 @@ private struct KickVODCardView: View {
                     .frame(maxWidth: .infinity)
                     .clipped()
 
-                // Status badge (top-left)
                 VStack {
                     HStack {
                         if isCompleted {
@@ -1249,7 +608,6 @@ private struct KickVODCardView: View {
                 }
                 .padding(8)
 
-                // Duration pill
                 Text(kickFormatDuration(vod.durationSec))
                     .font(.system(size: 11, weight: .bold).monospacedDigit())
                     .foregroundColor(.white)
@@ -1258,7 +616,6 @@ private struct KickVODCardView: View {
                     .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 6))
                     .padding(8)
 
-                // Progress bar
                 if position >= 10 {
                     GeometryReader { g in
                         ZStack(alignment: .leading) {
@@ -1306,70 +663,6 @@ private struct KickVODCardView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .contentShape(Rectangle())
         .onTapGesture(perform: onPlay)
-    }
-}
-
-private struct KickLiveStreamCardView: View {
-    let stream: KickLiveStreamItem
-    let onTap: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ZStack(alignment: .topLeading) {
-                KickRemoteImage(urlString: stream.thumbnail)
-                    .aspectRatio(16 / 9, contentMode: .fill)
-                    .frame(maxWidth: .infinity)
-                    .clipped()
-
-                HStack(spacing: 6) {
-                    Text("CANLI")
-                        .font(.system(size: 10, weight: .black))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.red, in: RoundedRectangle(cornerRadius: 5))
-                    Text("\(kickFormatViews(stream.viewers)) izleyici")
-                        .font(.system(size: 10.5, weight: .bold).monospacedDigit())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 5))
-                }
-                .padding(8)
-            }
-
-            HStack(spacing: 10) {
-                KickRemoteImage(urlString: stream.profilePic)
-                    .frame(width: 36, height: 36)
-                    .clipShape(Circle())
-                    .overlay(Circle().stroke(KickTheme.kickGreen.opacity(0.75), lineWidth: 1.5))
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(stream.title)
-                        .font(.subheadline.bold())
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                    HStack(spacing: 6) {
-                        Text(stream.username)
-                            .font(.caption.bold())
-                            .foregroundColor(KickTheme.kickGreen)
-                        if !stream.category.isEmpty {
-                            Text("• \(stream.category)")
-                                .font(.caption)
-                                .foregroundColor(KickTheme.muted)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-                Spacer()
-            }
-            .padding(11)
-        }
-        .background(KickTheme.card, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onTap)
     }
 }
 
