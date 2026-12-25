@@ -439,13 +439,47 @@ struct KickCinemaPlayerView: View {
     @State private var showControls = true
     @State private var hideTask: DispatchWorkItem?
     @State private var loadedSessionID: String?
+    @State private var activeSeekSide: Int = 0
+    @State private var accumulatedSeek: Int = 0
+    @State private var seekPulse = false
+    @State private var seekResetTask: DispatchWorkItem?
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             KickVideoLayerView(player: vm.player)
                 .ignoresSafeArea()
-                .onTapGesture { toggleControls() }
+
+            // Double-tap seek layer (below controls & slider)
+            GeometryReader { geo in
+                let sideWidth = geo.size.width * 0.35
+                let centerWidth = max(0, geo.size.width - sideWidth * 2)
+                HStack(spacing: 0) {
+                    Color.clear
+                        .frame(width: sideWidth, height: geo.size.height)
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { triggerSeek(side: -1) }
+                        .onTapGesture(count: 1) { handleZoneTap(side: -1) }
+
+                    Color.clear
+                        .frame(width: centerWidth, height: geo.size.height)
+                        .contentShape(Rectangle())
+                        .onTapGesture { toggleControls() }
+
+                    Color.clear
+                        .frame(width: sideWidth, height: geo.size.height)
+                        .contentShape(Rectangle())
+                        .onTapGesture(count: 2) { triggerSeek(side: 1) }
+                        .onTapGesture(count: 1) { handleZoneTap(side: 1) }
+                }
+            }
+            .ignoresSafeArea()
+
+            if activeSeekSide != 0 {
+                seekFeedbackOverlay
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
 
             if vm.isBuffering && vm.errorMessage == nil {
                 VStack(spacing: 6) {
@@ -502,6 +536,17 @@ struct KickCinemaPlayerView: View {
             if showControls {
                 controlsOverlay
             }
+
+            if showControls && vm.errorMessage == nil && !vm.isBuffering {
+                Button { vm.togglePlayPause(); scheduleAutoHide() } label: {
+                    Image(systemName: vm.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 56))
+                        .foregroundColor(.white)
+                        .shadow(color: .black.opacity(0.45), radius: 6, x: 0, y: 2)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(vm.isPlaying ? "Duraklat" : "Oynat")
+            }
         }
         .statusBarHidden(true)
         .onAppear {
@@ -513,6 +558,8 @@ struct KickCinemaPlayerView: View {
             scheduleAutoHide()
         }
         .onDisappear {
+            seekResetTask?.cancel()
+            hideTask?.cancel()
             vm.stop()
             OrientationManager.shared.lockPortrait()
         }
@@ -589,45 +636,6 @@ struct KickCinemaPlayerView: View {
 
             Spacer()
 
-            // Center transport
-            HStack(spacing: 24) {
-                Button { vm.skip(by: -30); scheduleAutoHide() } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: "gobackward.30").font(.title2)
-                        Text("-30sn").font(.system(size: 10, weight: .semibold))
-                    }
-                    .foregroundColor(.white)
-                }
-                Button { vm.skip(by: -10); scheduleAutoHide() } label: {
-                    Image(systemName: "gobackward.10").font(.title2).foregroundColor(.white)
-                }
-                Button { vm.togglePlayPause(); scheduleAutoHide() } label: {
-                    Image(systemName: vm.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 52))
-                        .foregroundColor(.white)
-                }
-                Button { vm.skip(by: 10); scheduleAutoHide() } label: {
-                    Image(systemName: "goforward.10").font(.title2).foregroundColor(.white)
-                }
-                Button { vm.skip(by: 30); scheduleAutoHide() } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: "goforward.30").font(.title2)
-                        Text("+30sn").font(.system(size: 10, weight: .semibold))
-                    }
-                    .foregroundColor(.white)
-                }
-                Button { vm.skip(by: 300); scheduleAutoHide() } label: {
-                    Text("+5dk")
-                        .font(.caption.bold())
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                        .background(Color.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 7))
-                }
-            }
-
-            Spacer()
-
             // Bottom seek bar + mute + safe-area Yan İzle / Döndür button
             VStack(spacing: 6) {
                 Slider(
@@ -695,7 +703,77 @@ struct KickCinemaPlayerView: View {
         }
     }
 
+    private var seekFeedbackOverlay: some View {
+        GeometryReader { geo in
+            HStack {
+                if activeSeekSide == -1 {
+                    seekIndicatorBadge(seconds: accumulatedSeek, isForward: false)
+                        .frame(width: geo.size.width * 0.35, height: geo.size.height)
+                    Spacer()
+                } else if activeSeekSide == 1 {
+                    Spacer()
+                    seekIndicatorBadge(seconds: accumulatedSeek, isForward: true)
+                        .frame(width: geo.size.width * 0.35, height: geo.size.height)
+                }
+            }
+        }
+        .ignoresSafeArea()
+    }
+
+    private func seekIndicatorBadge(seconds: Int, isForward: Bool) -> some View {
+        let label = seconds > 0 ? "+\(seconds) sn" : "\(seconds) sn"
+        return VStack(spacing: 5) {
+            Image(systemName: isForward ? "forward.fill" : "backward.fill")
+                .font(.title3.bold())
+                .foregroundColor(.white)
+                .scaleEffect(seekPulse ? 1.12 : 0.92)
+            Text(label)
+                .font(.caption.bold().monospacedDigit())
+                .foregroundColor(.white)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
+        .background(Color.black.opacity(0.55), in: Capsule())
+    }
+
+    private func handleZoneTap(side: Int) {
+        if activeSeekSide == side {
+            triggerSeek(side: side)
+        } else {
+            toggleControls()
+        }
+    }
+
+    private func triggerSeek(side: Int) {
+        let delta = side * 10
+        if activeSeekSide == side {
+            accumulatedSeek += delta
+        } else {
+            activeSeekSide = side
+            accumulatedSeek = delta
+        }
+        vm.skip(by: Double(delta))
+        seekPulse = false
+        withAnimation(.easeOut(duration: 0.16)) {
+            seekPulse = true
+        }
+        if showControls { scheduleAutoHide() }
+
+        seekResetTask?.cancel()
+        let task = DispatchWorkItem {
+            withAnimation(.easeOut(duration: 0.22)) {
+                activeSeekSide = 0
+                accumulatedSeek = 0
+                seekPulse = false
+            }
+        }
+        seekResetTask = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: task)
+    }
+
     private func closePlayer() {
+        seekResetTask?.cancel()
+        hideTask?.cancel()
         vm.stop()
         OrientationManager.shared.lockPortrait()
         onClose()
