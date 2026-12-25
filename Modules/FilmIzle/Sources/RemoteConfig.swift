@@ -11,11 +11,11 @@ struct RemoteSitesConfig: Codable {
 
     static let fallback = RemoteSitesConfig(
         hdfilmkedisi: "https://hdfilmkedisi.com",
-        ddizibox: "https://ddizibox.icu",
+        ddizibox: "https://ddizibox.live",
         dizibox: "https://www.dizibox.live",
-        dizilife: "https://dizi90.life",
-        dizipal: "https://dizipal2168.com",
-        dizipalorj: "https://dizipalorjinal34.com"
+        dizilife: "https://dizi91.life",
+        dizipal: "https://dizipal2169.com",
+        dizipalorj: "https://dizipalorjinal35.com"
     )
 }
 
@@ -102,9 +102,21 @@ final class RemoteConfigManager: ObservableObject {
         return copy
     }
 
+    private func pickHigherNumberedDomain(_ candidate: String, fallback: String, pattern: String) -> String {
+        let candNum = Int(firstRegexMatch(pattern, in: candidate) ?? "") ?? 0
+        let fbNum = Int(firstRegexMatch(pattern, in: fallback) ?? "") ?? 0
+        return candNum >= fbNum ? candidate : fallback
+    }
+
     private func applyPayload(_ payload: RemoteConfigPayload) {
+        var safeSites = payload.sites
+        let fb = RemoteSitesConfig.fallback
+        safeSites.dizilife = pickHigherNumberedDomain(safeSites.dizilife, fallback: fb.dizilife, pattern: "dizi(\\d+)\\.life")
+        safeSites.dizipal = pickHigherNumberedDomain(safeSites.dizipal, fallback: fb.dizipal, pattern: "dizipal(\\d+)\\.com")
+        safeSites.dizipalorj = pickHigherNumberedDomain(safeSites.dizipalorj, fallback: fb.dizipalorj, pattern: "dizipalorjinal(\\d+)\\.com")
+
         lock.lock()
-        lockedSites = payload.sites
+        lockedSites = safeSites
         lock.unlock()
 
         let hasUpdate = compareVersions(currentAppVersion, payload.version) == .orderedAscending
@@ -115,7 +127,7 @@ final class RemoteConfigManager: ObservableObject {
         ) : nil
 
         DispatchQueue.main.async {
-            self.sites = payload.sites
+            self.sites = safeSites
             self.availableUpdate = updateObj
         }
     }

@@ -61,6 +61,9 @@ final class PlayerViewModel: ObservableObject {
 
     private func technicalErrorDetail(item: AVPlayerItem?, fallback: String) -> String {
         var parts: [String] = []
+        if let src = currentStream?.sourceLabel, !src.isEmpty {
+            parts.append("Kaynak: \(src)")
+        }
         if let err = item?.error as NSError? {
             parts.append("\(err.localizedDescription) (kod \(err.code))")
         } else if let pErr = player.error as NSError? {
@@ -75,7 +78,7 @@ final class PlayerViewModel: ObservableObject {
                 parts.append(comment)
             }
         }
-        return parts.isEmpty ? fallback : parts.joined(separator: " • ")
+        return parts.count <= (currentStream == nil ? 0 : 1) ? fallback : parts.joined(separator: " • ")
     }
 
     func load(stream: MovieStreamResult, meta: [String: Any]?, hasNext: Bool) {
@@ -162,6 +165,9 @@ final class PlayerViewModel: ObservableObject {
                         if self.player.timeControlStatus == .playing {
                             self.cancelLoadTimeout()
                             self.isBuffering = false
+                        } else if self.player.rate == 0 {
+                            self.player.play()
+                            self.isPlaying = true
                         }
                     }
                 case .failed:

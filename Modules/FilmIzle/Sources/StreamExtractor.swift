@@ -71,14 +71,40 @@ final class StreamExtractor {
     }
 
     private func syncGet(url: URL, referer: String, retries: Int = 1, extraHeaders: [String: String] = [:]) throws -> (Data, String) {
+        let host = url.host?.lowercased() ?? ""
+        var headers: [String: String] = [
+            "User-Agent": kDesktopUserAgent,
+            "Referer": referer,
+            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"
+        ]
+        if host.contains("hdfilmkedisi") {
+            let ck = cookieHeaderForHDFilmKedisi()
+            if !ck.isEmpty { headers["Cookie"] = ck }
+        }
+        for (k, v) in extraHeaders { headers[k] = v }
+
+        let useDoHFirst = (url.scheme?.lowercased() == "https" && DoHHTTPClient.shared.shouldUseDoHFirst(for: host))
         var lastError: Error?
+
         for attempt in 0...retries {
+            if useDoHFirst {
+                if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "GET", headers: headers, timeout: 12) {
+                    if resp.statusCode >= 500 && attempt < retries {
+                        Thread.sleep(forTimeInterval: 0.4); continue
+                    }
+                    guard (200...299).contains(resp.statusCode) else {
+                        throw ExtractionError("HTTP \(resp.statusCode) hatası (\(host)).")
+                    }
+                    return (resp.data, resp.headers["content-type"] ?? "")
+                }
+                lastError = ExtractionError("Bağlantı zaman aşımına uğradı (\(host)).")
+                if attempt < retries { Thread.sleep(forTimeInterval: 0.4); continue }
+                throw lastError!
+            }
+
             var req = URLRequest(url: url)
             req.httpMethod = "GET"
-            req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
-            req.setValue(referer, forHTTPHeaderField: "Referer")
-            req.setValue("tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7", forHTTPHeaderField: "Accept-Language")
-            for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
+            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
 
             let sem = DispatchSemaphore(value: 0)
             var outData: Data?
@@ -90,19 +116,29 @@ final class StreamExtractor {
                 sem.signal()
             }
             task.resume()
+            var directNetErr = false
             if sem.wait(timeout: .now() + 12) == .timedOut {
                 task.cancel()
-                lastError = ExtractionError("Bağlantı zaman aşımına uğradı.")
+                directNetErr = true
+                lastError = ExtractionError("Bağlantı zaman aşımına uğradı (\(host)).")
+            } else if let err = outErr {
+                directNetErr = true
+                lastError = ExtractionError("Bağlantı hatası (\(host)): \(err.localizedDescription)")
+            }
+
+            if directNetErr && url.scheme?.lowercased() == "https" {
+                if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "GET", headers: headers, timeout: 12) {
+                    if (200...299).contains(resp.statusCode) {
+                        return (resp.data, resp.headers["content-type"] ?? "")
+                    }
+                    lastError = ExtractionError("HTTP \(resp.statusCode) hatası (\(host)).")
+                }
                 if attempt < retries { Thread.sleep(forTimeInterval: 0.4); continue }
                 throw lastError!
             }
-            if let err = outErr {
-                lastError = ExtractionError("Bağlantı hatası: \(err.localizedDescription)")
-                if attempt < retries { Thread.sleep(forTimeInterval: 0.4); continue }
-                throw lastError!
-            }
+
             guard let http = outResp, let data = outData else {
-                lastError = ExtractionError("Sunucudan yanıt alınamadı.")
+                lastError = ExtractionError("Sunucudan yanıt alınamadı (\(host)).")
                 if attempt < retries { Thread.sleep(forTimeInterval: 0.4); continue }
                 throw lastError!
             }
@@ -110,7 +146,7 @@ final class StreamExtractor {
                 Thread.sleep(forTimeInterval: 0.4); continue
             }
             guard (200...299).contains(http.statusCode) else {
-                throw ExtractionError("HTTP \(http.statusCode) hatası.")
+                throw ExtractionError("HTTP \(http.statusCode) hatası (\(host)).")
             }
             return (data, http.value(forHTTPHeaderField: "Content-Type") ?? "")
         }
@@ -118,13 +154,30 @@ final class StreamExtractor {
     }
 
     private func syncPostJSON(url: URL, payload: [String: Any], referer: String) throws -> [String: Any] {
+        let bodyData = try JSONSerialization.data(withJSONObject: payload)
+        let host = url.host?.lowercased() ?? ""
+        var headers: [String: String] = [
+            "User-Agent": kDesktopUserAgent,
+            "Content-Type": "application/json",
+            "Referer": referer,
+            "Origin": hfkBaseURL
+        ]
+        let ck = cookieHeaderForHDFilmKedisi()
+        if !ck.isEmpty { headers["Cookie"] = ck }
+
+        if url.scheme?.lowercased() == "https" && DoHHTTPClient.shared.shouldUseDoHFirst(for: host) {
+            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "POST", headers: headers, body: bodyData, timeout: 15),
+               (200...299).contains(resp.statusCode),
+               let obj = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] {
+                return obj
+            }
+            throw ExtractionError("Oynatma API yanıtı okunamadı (\(host)).")
+        }
+
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue(referer, forHTTPHeaderField: "Referer")
-        req.setValue(hfkBaseURL, forHTTPHeaderField: "Origin")
-        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        req.httpBody = bodyData
 
         let sem = DispatchSemaphore(value: 0)
         var outData: Data?
@@ -135,7 +188,16 @@ final class StreamExtractor {
             sem.signal()
         }
         task.resume()
-        if sem.wait(timeout: .now() + 18) == .timedOut { task.cancel(); throw ExtractionError("Oynatma API zaman aşımına uğradı.") }
+        let timedOut = (sem.wait(timeout: .now() + 18) == .timedOut)
+        if timedOut { task.cancel() }
+        if (timedOut || outErr != nil) && url.scheme?.lowercased() == "https" {
+            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "POST", headers: headers, body: bodyData, timeout: 15),
+               (200...299).contains(resp.statusCode),
+               let obj = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] {
+                return obj
+            }
+        }
+        if timedOut { throw ExtractionError("Oynatma API zaman aşımına uğradı.") }
         if let err = outErr { throw ExtractionError("Oynatma API hatası: \(err.localizedDescription)") }
         guard let http = outResp, (200...299).contains(http.statusCode), let data = outData,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -145,18 +207,33 @@ final class StreamExtractor {
     }
 
     private func syncPostForm(url: URL, params: [String: String], referer: String, extraHeaders: [String: String] = [:]) throws -> [String: Any] {
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue(referer, forHTTPHeaderField: "Referer")
-        req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
-        req.setValue("application/json, text/javascript, */*; q=0.01", forHTTPHeaderField: "Accept")
-        req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
-        for (k, v) in extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        let host = url.host?.lowercased() ?? ""
+        var headers: [String: String] = [
+            "User-Agent": kDesktopUserAgent,
+            "Referer": referer,
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "X-Requested-With": "XMLHttpRequest"
+        ]
+        for (k, v) in extraHeaders { headers[k] = v }
         let bodyStr = params.map { k, v in
             "\(k.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? k)=\(v.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? v)"
         }.joined(separator: "&")
-        req.httpBody = bodyStr.data(using: .utf8)
+        let bodyData = bodyStr.data(using: .utf8)
+
+        if url.scheme?.lowercased() == "https" && DoHHTTPClient.shared.shouldUseDoHFirst(for: host) {
+            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "POST", headers: headers, body: bodyData, timeout: 15),
+               (200...299).contains(resp.statusCode),
+               let json = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] {
+                return json
+            }
+            throw ExtractionError("Form yanıtı okunamadı (\(host)).")
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        req.httpBody = bodyData
 
         let sem = DispatchSemaphore(value: 0)
         var outData: Data?
@@ -167,7 +244,16 @@ final class StreamExtractor {
             sem.signal()
         }
         task.resume()
-        if sem.wait(timeout: .now() + 15) == .timedOut { task.cancel(); throw ExtractionError("POST zaman aşımına uğradı.") }
+        let timedOut = (sem.wait(timeout: .now() + 15) == .timedOut)
+        if timedOut { task.cancel() }
+        if (timedOut || outErr != nil) && url.scheme?.lowercased() == "https" {
+            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "POST", headers: headers, body: bodyData, timeout: 15),
+               (200...299).contains(resp.statusCode),
+               let json = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] {
+                return json
+            }
+        }
+        if timedOut { throw ExtractionError("POST zaman aşımına uğradı.") }
         if let err = outErr { throw ExtractionError("Bağlantı hatası: \(err.localizedDescription)") }
         guard let http = outResp, (200...299).contains(http.statusCode), let data = outData,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -176,7 +262,7 @@ final class StreamExtractor {
         return json
     }
 
-    private func rewritePlaylistSegments(_ text: String, proxy: LocalProxyServer, baseURL: String, forceProxy: Bool) -> (String, Bool) {
+    private func rewritePlaylistSegments(_ text: String, proxy: LocalProxyServer, baseURL: String, forceProxy: Bool, sessionID: String) -> (String, Bool) {
         let usesFMP4 = text.contains("#EXT-X-MAP:")
         let route = usesFMP4 ? "seg.mp4" : "seg.ts"
         let lines = text.components(separatedBy: CharacterSet.newlines)
@@ -187,18 +273,18 @@ final class StreamExtractor {
             if line.isEmpty { continue }
             if line.hasPrefix("#EXT-X-KEY:") {
                 if let uri = firstRegexMatch("URI=\"([^\"]+)\"", in: line), let abs = absURL(uri, baseURL: baseURL) {
-                    line = line.replacingOccurrences(of: "URI=\"\(uri)\"", with: "URI=\"\(proxy.proxySegmentURL(for: abs.absoluteString, route: "seg.key"))\"")
+                    line = line.replacingOccurrences(of: "URI=\"\(uri)\"", with: "URI=\"\(proxy.proxySegmentURL(for: abs.absoluteString, route: "seg.key", sessionID: sessionID))\"")
                 }
                 out.append(line)
             } else if line.hasPrefix("#EXT-X-MAP:") {
                 if let uri = firstRegexMatch("URI=\"([^\"]+)\"", in: line), let abs = absURL(uri, baseURL: baseURL) {
-                    line = line.replacingOccurrences(of: "URI=\"\(uri)\"", with: "URI=\"\(proxy.proxySegmentURL(for: abs.absoluteString, route: "seg.mp4"))\"")
+                    line = line.replacingOccurrences(of: "URI=\"\(uri)\"", with: "URI=\"\(proxy.proxySegmentURL(for: abs.absoluteString, route: "seg.mp4", sessionID: sessionID))\"")
                 }
                 out.append(line)
             } else if !line.hasPrefix("#") {
                 let isRel = !line.hasPrefix("http://") && !line.hasPrefix("https://")
                 if let abs = absURL(line, baseURL: baseURL) {
-                    out.append((forceProxy || isRel) ? proxy.proxySegmentURL(for: abs.absoluteString, route: route) : abs.absoluteString)
+                    out.append((forceProxy || isRel) ? proxy.proxySegmentURL(for: abs.absoluteString, route: route, sessionID: sessionID) : abs.absoluteString)
                 } else {
                     out.append(line)
                 }
@@ -283,18 +369,22 @@ final class StreamExtractor {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .first { !$0.isEmpty && !$0.hasPrefix("#") }
         guard let segStr = firstSeg, let segURL = URL(string: segStr) else { return true }
-        var req = URLRequest(url: segURL)
-        req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
-        let sem = DispatchSemaphore(value: 0)
-        var ok = false
-        let task = session.dataTask(with: req) { _, resp, _ in
-            if let http = resp as? HTTPURLResponse, (200...399).contains(http.statusCode) { ok = true }
-            sem.signal()
+        for attempt in 0...1 {
+            var req = URLRequest(url: segURL)
+            req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+            let sem = DispatchSemaphore(value: 0)
+            var ok = false
+            let task = session.dataTask(with: req) { _, resp, _ in
+                if let http = resp as? HTTPURLResponse, (200...399).contains(http.statusCode) { ok = true }
+                sem.signal()
+            }
+            task.resume()
+            if sem.wait(timeout: .now() + 10) == .timedOut { task.cancel() }
+            if ok { return true }
+            if attempt == 0 { Thread.sleep(forTimeInterval: 0.25) }
         }
-        task.resume()
-        if sem.wait(timeout: .now() + 8) == .timedOut { task.cancel() }
-        return ok
+        return false
     }
 
     private func measureBundleBitrateKbps(sessionID: String, proxy: LocalProxyServer) -> Int {
@@ -327,6 +417,19 @@ final class StreamExtractor {
             sem.signal()
         }.resume()
         _ = sem.wait(timeout: .now() + 5)
+        if kbps > 0 { return kbps }
+
+        var getReq = URLRequest(url: segURL)
+        getReq.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
+        let getSem = DispatchSemaphore(value: 0)
+        let getTask = session.dataTask(with: getReq) { data, _, _ in
+            if let d = data, !d.isEmpty {
+                kbps = Int((Double(d.count) * 8.0) / dur / 1000.0)
+            }
+            getSem.signal()
+        }
+        getTask.resume()
+        if getSem.wait(timeout: .now() + 7) == .timedOut { getTask.cancel() }
         return kbps
     }
 
@@ -490,7 +593,7 @@ final class StreamExtractor {
         let (embedData, _) = try syncGet(url: embedURL, referer: cleanURLString)
         let embedHTML = String(data: embedData, encoding: .utf8) ?? ""
         let normEmbed = unescapeRSC(embedHTML)
-        proxy.setUpstreamAuth(cookieHeader: cookieHeaderForHDFilmKedisi(), referer: embedURL.absoluteString)
+        let hfkCookie = cookieHeaderForHDFilmKedisi()
 
         let masterRel = firstRegexMatch("\"masterUrl\"\\s*:\\s*\"(/api/stream/[A-Za-z0-9_-]+)\"", in: normEmbed)
         var textTracks: [[String: Any]] = []
@@ -533,10 +636,30 @@ final class StreamExtractor {
                 masterText = txt
             }
         }
-        guard let validMaster = masterText else { throw ExtractionError("HLS (.m3u8) listesi bulunamadı.") }
+        if masterText == nil {
+            var allStreams = Set<String>()
+            for m in allRegexMatches("/api/stream/[A-Za-z0-9_-]+", in: embedHTML) {
+                if let r = Range(m.range, in: embedHTML) { allStreams.insert(String(embedHTML[r])) }
+            }
+            for s in allStreams.sorted() where !seenTracks.contains(s) {
+                guard let sURL = absURL(s), let (data, ct) = try? syncGet(url: sURL, referer: embedURL.absoluteString) else { continue }
+                let txt = String(data: data, encoding: .utf8) ?? ""
+                let trimmed = txt.trimmingCharacters(in: .whitespacesAndNewlines)
+                if ct.lowercased().contains("mpegurl") || trimmed.hasPrefix("#EXTM3U") {
+                    masterText = txt
+                    break
+                }
+                if (ct.lowercased().contains("vtt") || trimmed.uppercased().hasPrefix("WEBVTT")) && !seenTracks.contains(s) {
+                    textTracks.append(["url": s, "label": "Altyazı \(textTracks.count + 1)", "lang": "", "default": false])
+                    seenTracks.insert(s)
+                }
+            }
+        }
+        guard let validMaster = masterText else { throw ExtractionError("HDFilmKedisi HLS (.m3u8) listesi bulunamadı.") }
 
         return try buildHLSBundle(
             validMaster: validMaster, masterBaseURL: hfkBaseURL, embedReferer: embedURL.absoluteString,
+            cookieHeader: hfkCookie,
             slug: slug, title: title, sourceLabel: "HDFilmKedisi",
             initialTracks: textTracks, pageURLString: cleanURLString, proxy: proxy, forceProxy: true
         )
@@ -670,7 +793,6 @@ final class StreamExtractor {
             if let r = t.range(of: "| Dizipal", options: .caseInsensitive) { t = String(t[..<r.lowerBound]).trimmingCharacters(in: .whitespaces) }
             if !t.isEmpty { title = t }
         }
-        proxy.setUpstreamAuth(cookieHeader: "", referer: embedRef)
         let (mData, _) = try syncGet(url: validMasterURL, referer: embedRef)
         let masterText = String(data: mData, encoding: .utf8) ?? ""
         guard masterText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
@@ -678,16 +800,23 @@ final class StreamExtractor {
         }
         return try buildHLSBundle(
             validMaster: masterText, masterBaseURL: validMasterURL.absoluteString, embedReferer: embedRef,
+            cookieHeader: "",
             slug: pageURL.pathComponents.last ?? "dizipalorj", title: title, sourceLabel: "DiziPAL Orj",
             initialTracks: subs, pageURLString: pageURL.absoluteString, proxy: proxy, forceProxy: true
         )
     }
 
     private func extractDizipal(pageURL: URL, proxy: LocalProxyServer) throws -> MovieStreamResult {
-        let origin = "\(pageURL.scheme ?? "https")://\(pageURL.host ?? "dizipal2168.com")/"
-        let (pageData, _) = try syncGet(url: pageURL, referer: origin)
+        let origin = "\(pageURL.scheme ?? "https")://\(pageURL.host ?? "dizipal2169.com")/"
+        let dpHeaders = [
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "same-origin"
+        ]
+        let (pageData, _) = try syncGet(url: pageURL, referer: origin, extraHeaders: dpHeaders)
         let pageHTML = String(data: pageData, encoding: .utf8) ?? ""
-        if pageHTML.contains("Doğrulama · DiziPAL") || pageHTML.contains("/_bcs?t=") {
+        if pageHTML.contains("Doğrulama · DiziPAL") || pageHTML.contains("/_bcs?t=") || pageHTML.contains("İnsan olduğunuzu doğruluyoruz") {
             throw ExtractionError("DiziPAL doğrulama gerektiriyor.")
         }
         let (masterURL, embedRef) = resolveDizipalStream(pageURL: pageURL, pageHTML: pageHTML)
@@ -699,7 +828,6 @@ final class StreamExtractor {
             if let r = t.range(of: "| DiziPAL", options: .caseInsensitive) { t = String(t[..<r.lowerBound]).trimmingCharacters(in: .whitespaces) }
             if !t.isEmpty { title = t }
         }
-        proxy.setUpstreamAuth(cookieHeader: "", referer: embedRef)
         let (mData, _) = try syncGet(url: validMasterURL, referer: embedRef)
         let masterText = String(data: mData, encoding: .utf8) ?? ""
         guard masterText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
@@ -707,6 +835,7 @@ final class StreamExtractor {
         }
         return try buildHLSBundle(
             validMaster: masterText, masterBaseURL: validMasterURL.absoluteString, embedReferer: embedRef,
+            cookieHeader: "",
             slug: pageURL.pathComponents.last ?? "dizipal", title: title, sourceLabel: "DiziPAL",
             initialTracks: [], pageURLString: pageURL.absoluteString, proxy: proxy, forceProxy: true
         )
@@ -736,7 +865,6 @@ final class StreamExtractor {
             let t = htmlUnescapeBasic(rawTitle).replacingOccurrences(of: " İzle", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespacesAndNewlines)
             if !t.isEmpty { title = t }
         }
-        proxy.setUpstreamAuth(cookieHeader: "", referer: playerURL.absoluteString)
         let (mData, _) = try syncGet(url: masterURL, referer: playerURL.absoluteString)
         let masterText = String(data: mData, encoding: .utf8) ?? ""
         guard masterText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
@@ -744,6 +872,7 @@ final class StreamExtractor {
         }
         return try buildHLSBundle(
             validMaster: masterText, masterBaseURL: masterURL.absoluteString, embedReferer: playerURL.absoluteString,
+            cookieHeader: "",
             slug: pageURL.pathComponents.last ?? "dizilife", title: title, sourceLabel: "Dizi.life",
             initialTracks: [], pageURLString: pageStr, proxy: proxy, forceProxy: true
         )
@@ -809,7 +938,6 @@ final class StreamExtractor {
             t = t.replacingOccurrences(of: " izle", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces)
             if !t.isEmpty { title = t }
         }
-        proxy.setUpstreamAuth(cookieHeader: "", referer: embedURL.absoluteString)
         let (mData, _) = try syncGet(url: masterURL, referer: embedURL.absoluteString)
         let masterText = String(data: mData, encoding: .utf8) ?? ""
         guard masterText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
@@ -817,6 +945,7 @@ final class StreamExtractor {
         }
         return try buildHLSBundle(
             validMaster: masterText, masterBaseURL: masterURL.absoluteString, embedReferer: embedURL.absoluteString,
+            cookieHeader: "",
             slug: pageURL.pathComponents.last ?? "dizibox", title: title, sourceLabel: "DiziBOX",
             initialTracks: textTracks, pageURLString: pageStr, proxy: proxy, forceProxy: true
         )
@@ -824,7 +953,7 @@ final class StreamExtractor {
 
     private func extractDDiziBOX(pageURL: URL, proxy: LocalProxyServer) throws -> MovieStreamResult {
         let pageStr = pageURL.absoluteString
-        let origin = "\(pageURL.scheme ?? "https")://\(pageURL.host ?? "ddizibox.icu")/"
+        let origin = "\(pageURL.scheme ?? "https")://\(pageURL.host ?? "ddizibox.live")/"
         let (pageData, _) = try syncGet(url: pageURL, referer: origin)
         let pageHTML = String(data: pageData, encoding: .utf8) ?? ""
         guard let pvSlug = firstRegexMatch("data-pv=[\"']([^\"']+)[\"']", in: pageHTML) else {
@@ -865,7 +994,6 @@ final class StreamExtractor {
             t = t.replacingOccurrences(of: " izle", with: "", options: .caseInsensitive).trimmingCharacters(in: .whitespaces)
             if !t.isEmpty { title = t }
         }
-        proxy.setUpstreamAuth(cookieHeader: "", referer: playerURL.absoluteString)
         let (mData, _) = try syncGet(url: streamURL, referer: playerURL.absoluteString)
         let masterText = String(data: mData, encoding: .utf8) ?? ""
         guard masterText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
@@ -874,6 +1002,7 @@ final class StreamExtractor {
         let slug = pageURL.pathComponents.filter { $0 != "/" }.joined(separator: "_")
         return try buildHLSBundle(
             validMaster: masterText, masterBaseURL: streamURL.absoluteString, embedReferer: playerURL.absoluteString,
+            cookieHeader: "",
             slug: slug.isEmpty ? "ddizibox" : slug, title: title, sourceLabel: "DDiziBOX",
             initialTracks: textTracks, pageURLString: pageStr, proxy: proxy, forceProxy: true
         )
@@ -883,6 +1012,7 @@ final class StreamExtractor {
         validMaster: String,
         masterBaseURL: String,
         embedReferer: String,
+        cookieHeader: String,
         slug: String,
         title: String,
         sourceLabel: String,
@@ -892,6 +1022,7 @@ final class StreamExtractor {
         forceProxy: Bool
     ) throws -> MovieStreamResult {
         let sessionID = "\(slugifyTurkish(slug))_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(6))"
+        proxy.setUpstreamAuth(sessionID: sessionID, cookieHeader: cookieHeader, referer: embedReferer)
         let sessionDir = proxy.rootDir.appendingPathComponent(sessionID, isDirectory: true)
         try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
 
@@ -909,7 +1040,7 @@ final class StreamExtractor {
             if line.hasPrefix("#EXT-X-MEDIA:TYPE=AUDIO") {
                 if let uri = firstRegexMatch("URI=\"([^\"]+)\"", in: line), let aURL = absURL(uri, baseURL: masterBaseURL) {
                     let (aData, _) = try syncGet(url: aURL, referer: embedReferer)
-                    let (rewrittenAudio, aFMP4) = rewritePlaylistSegments(String(data: aData, encoding: .utf8) ?? "", proxy: proxy, baseURL: aURL.absoluteString, forceProxy: forceProxy)
+                    let (rewrittenAudio, aFMP4) = rewritePlaylistSegments(String(data: aData, encoding: .utf8) ?? "", proxy: proxy, baseURL: aURL.absoluteString, forceProxy: forceProxy, sessionID: sessionID)
                     usesFMP4 = usesFMP4 || aFMP4
                     let localName = "audio_\(audioLines.count).m3u8"
                     try rewrittenAudio.write(to: sessionDir.appendingPathComponent(localName), atomically: true, encoding: .utf8)
@@ -946,7 +1077,7 @@ final class StreamExtractor {
 
         if variants.isEmpty {
             guard validMaster.contains("#EXTINF:") else { throw ExtractionError("Video kalitesi bulunamadı.") }
-            let (rewrittenVideo, vFMP4) = rewritePlaylistSegments(validMaster, proxy: proxy, baseURL: masterBaseURL, forceProxy: forceProxy)
+            let (rewrittenVideo, vFMP4) = rewritePlaylistSegments(validMaster, proxy: proxy, baseURL: masterBaseURL, forceProxy: forceProxy, sessionID: sessionID)
             usesFMP4 = usesFMP4 || vFMP4
             try rewrittenVideo.write(to: sessionDir.appendingPathComponent("video.m3u8"), atomically: true, encoding: .utf8)
         } else {
@@ -956,7 +1087,7 @@ final class StreamExtractor {
             bestW = best.width; bestH = best.height
             guard let bestVideoURL = absURL(best.uri, baseURL: masterBaseURL) else { throw ExtractionError("Video akış adresi geçersiz.") }
             let (vData, _) = try syncGet(url: bestVideoURL, referer: embedReferer)
-            let (rewrittenVideo, vFMP4) = rewritePlaylistSegments(String(data: vData, encoding: .utf8) ?? "", proxy: proxy, baseURL: bestVideoURL.absoluteString, forceProxy: forceProxy)
+            let (rewrittenVideo, vFMP4) = rewritePlaylistSegments(String(data: vData, encoding: .utf8) ?? "", proxy: proxy, baseURL: bestVideoURL.absoluteString, forceProxy: forceProxy, sessionID: sessionID)
             usesFMP4 = usesFMP4 || vFMP4
             try rewrittenVideo.write(to: sessionDir.appendingPathComponent("video.m3u8"), atomically: true, encoding: .utf8)
             streamInf = best.inf

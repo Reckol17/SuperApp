@@ -27,6 +27,11 @@ enum FilmIzleModule {
         WatchHistoryStore.shared.cancelSyncRequests()
         RemoteConfigManager.shared.cancelRequests()
         WebViewHTMLFetcher.shared.teardown()
+        DoHHTTPClient.shared.clearCache()
+        DiziDomainFinder.clearCache()
+        DizipalDomainFinder.clearCache()
+        DizipalOrjDomainFinder.clearCache()
+        DDiziBoxDomainFinder.clearCache()
     }
 
     static let descriptor = MiniAppDescriptor(

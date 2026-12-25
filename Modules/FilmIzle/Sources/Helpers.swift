@@ -1,10 +1,315 @@
 import Foundation
 import CommonCrypto
+import Network
+import Security
 
 let kUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
-let kDesktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15"
+let kDesktopUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 let kMaxWidth = 2560
 let kMaxHeight = 1600
+
+// MARK: - DNS-over-HTTPS (DoH) + TLS SNI Fallback Client (matches Windows _DoHHTTPSConnection)
+
+final class DoHHTTPClient {
+    static let shared = DoHHTTPClient()
+
+    private let lock = NSLock()
+    private var ipCache: [String: String] = [:]
+    private var failedDirectHosts: Set<String> = []
+    private let nwQueue = DispatchQueue(label: "com.filmizle.ios.doh.nw", qos: .userInitiated, attributes: .concurrent)
+
+    private let dohSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 5
+        cfg.timeoutIntervalForResource = 6
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg)
+    }()
+
+    private init() {}
+
+    func clearCache() {
+        lock.lock()
+        ipCache.removeAll()
+        failedDirectHosts.removeAll()
+        lock.unlock()
+    }
+
+    func markNeedsDoH(_ host: String) {
+        let h = host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !h.isEmpty else { return }
+        lock.lock()
+        failedDirectHosts.insert(h)
+        lock.unlock()
+    }
+
+    func shouldUseDoHFirst(for host: String) -> Bool {
+        let h = host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !h.isEmpty, h != "127.0.0.1", h != "localhost", h != "1.1.1.1", h != "dns.google" else {
+            return false
+        }
+        lock.lock()
+        let known = failedDirectHosts.contains(h)
+        lock.unlock()
+        if known { return true }
+
+        // Detect Turkish ISP / OpenDNS block-page DNS poisoning (146.112.61.x)
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        let rc = getaddrinfo(h, nil, &hints, &res)
+        defer { if res != nil { freeaddrinfo(res) } }
+        if rc != 0 || res == nil {
+            markNeedsDoH(h)
+            return true
+        }
+        var cur = res
+        while let ptr = cur {
+            if let sa = ptr.pointee.ai_addr {
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(sa, socklen_t(ptr.pointee.ai_addrlen), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: hostBuf)
+                    if ip.hasPrefix("146.112.61.") {
+                        markNeedsDoH(h)
+                        return true
+                    }
+                }
+            }
+            cur = ptr.pointee.ai_next
+        }
+        return false
+    }
+
+    func resolveIP(for host: String) -> String? {
+        let h = host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !h.isEmpty, h != "127.0.0.1", h != "localhost", h != "1.1.1.1", h != "dns.google" else {
+            return nil
+        }
+        lock.lock()
+        if let cached = ipCache[h] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let enc = h.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? h
+        let endpoints = [
+            "https://1.1.1.1/dns-query?name=\(enc)&type=A",
+            "https://dns.google/resolve?name=\(enc)&type=A"
+        ]
+        for ep in endpoints {
+            guard let url = URL(string: ep) else { continue }
+            var req = URLRequest(url: url)
+            req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+            req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
+            let sem = DispatchSemaphore(value: 0)
+            var foundIP: String?
+            let task = dohSession.dataTask(with: req) { data, _, _ in
+                defer { sem.signal() }
+                guard let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let answers = obj["Answer"] as? [[String: Any]] else { return }
+                for ans in answers {
+                    if (ans["type"] as? Int) == 1, let ip = ans["data"] as? String, !ip.isEmpty {
+                        foundIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+                        break
+                    }
+                }
+            }
+            task.resume()
+            if sem.wait(timeout: .now() + 5) == .timedOut { task.cancel() }
+            if let ip = foundIP {
+                lock.lock()
+                ipCache[h] = ip
+                lock.unlock()
+                return ip
+            }
+        }
+        return nil
+    }
+
+    struct Response {
+        let data: Data
+        let statusCode: Int
+        let headers: [String: String]
+        let finalURL: URL
+    }
+
+    func performRequest(
+        url: URL,
+        method: String = "GET",
+        headers: [String: String] = [:],
+        body: Data? = nil,
+        timeout: TimeInterval = 12,
+        maxRedirects: Int = 5
+    ) -> Response? {
+        var currentURL = url
+        var currentMethod = method.uppercased()
+        var currentBody = body
+
+        for _ in 0...maxRedirects {
+            guard let host = currentURL.host,
+                  let scheme = currentURL.scheme?.lowercased(),
+                  scheme == "https" else { return nil }
+            guard let ip = resolveIP(for: host) else { return nil }
+            let portNum = UInt16(currentURL.port ?? 443)
+            guard let nwPort = NWEndpoint.Port(rawValue: portNum) else { return nil }
+
+            let tlsOptions = NWProtocolTLS.Options()
+            sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, host)
+            let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+            let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: params)
+
+            var pathAndQuery = currentURL.path.isEmpty ? "/" : currentURL.path
+            if let q = currentURL.query, !q.isEmpty { pathAndQuery += "?\(q)" }
+
+            var reqLines = ["\(currentMethod) \(pathAndQuery) HTTP/1.1"]
+            reqLines.append("Host: \(host)")
+            var hasUA = false
+            var hasAcceptEnc = false
+            var hasConn = false
+            for (k, v) in headers {
+                let kl = k.lowercased()
+                if kl == "host" { continue }
+                if kl == "user-agent" { hasUA = true }
+                if kl == "accept-encoding" { hasAcceptEnc = true }
+                if kl == "connection" { hasConn = true }
+                reqLines.append("\(k): \(v)")
+            }
+            if !hasUA { reqLines.append("User-Agent: \(kDesktopUserAgent)") }
+            if !hasAcceptEnc { reqLines.append("Accept-Encoding: identity") }
+            if !hasConn { reqLines.append("Connection: close") }
+            if let b = currentBody, !b.isEmpty {
+                reqLines.append("Content-Length: \(b.count)")
+            }
+            var rawReq = Data((reqLines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+            if let b = currentBody, !b.isEmpty { rawReq.append(b) }
+
+            let doneSem = DispatchSemaphore(value: 0)
+            let stateLock = NSLock()
+            var finished = false
+            var received = Data()
+            var failed = false
+
+            func finish(isError: Bool) {
+                stateLock.lock()
+                if !finished {
+                    finished = true
+                    failed = isError
+                    doneSem.signal()
+                }
+                stateLock.unlock()
+            }
+
+            func readLoop() {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
+                    if let d = data, !d.isEmpty {
+                        stateLock.lock()
+                        received.append(d)
+                        stateLock.unlock()
+                    }
+                    if isComplete {
+                        finish(isError: false)
+                        return
+                    }
+                    if error != nil {
+                        stateLock.lock()
+                        let hasData = !received.isEmpty
+                        stateLock.unlock()
+                        finish(isError: !hasData)
+                        return
+                    }
+                    readLoop()
+                }
+            }
+
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    conn.send(content: rawReq, completion: .contentProcessed { err in
+                        if err != nil {
+                            finish(isError: true)
+                        } else {
+                            readLoop()
+                        }
+                    })
+                case .failed, .cancelled:
+                    stateLock.lock()
+                    let hasData = !received.isEmpty
+                    stateLock.unlock()
+                    finish(isError: !hasData)
+                default:
+                    break
+                }
+            }
+
+            conn.start(queue: nwQueue)
+            let waitRes = doneSem.wait(timeout: .now() + timeout)
+            conn.cancel()
+            if waitRes == .timedOut || failed { return nil }
+
+            let sep = Data([13, 10, 13, 10])
+            guard let sepRange = received.range(of: sep) else { return nil }
+            let headerData = received.subdata(in: 0..<sepRange.lowerBound)
+            var bodyData = received.subdata(in: sepRange.upperBound..<received.count)
+
+            guard let headerStr = String(data: headerData, encoding: .utf8) ?? String(data: headerData, encoding: .isoLatin1) else {
+                return nil
+            }
+            let hLines = headerStr.components(separatedBy: "\r\n")
+            guard let statusLine = hLines.first else { return nil }
+            let sParts = statusLine.components(separatedBy: " ")
+            guard sParts.count >= 2, let statusCode = Int(sParts[1]) else { return nil }
+
+            var respHeaders: [String: String] = [:]
+            for line in hLines.dropFirst() {
+                if let idx = line.firstIndex(of: ":") {
+                    let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                    let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                    respHeaders[k] = v
+                }
+            }
+
+            if (301...308).contains(statusCode), let loc = respHeaders["location"],
+               let nextURL = URL(string: loc, relativeTo: currentURL)?.absoluteURL {
+                currentURL = nextURL
+                if statusCode == 301 || statusCode == 302 || statusCode == 303 {
+                    currentMethod = "GET"
+                    currentBody = nil
+                }
+                continue
+            }
+
+            if let te = respHeaders["transfer-encoding"], te.lowercased().contains("chunked") {
+                bodyData = decodeChunked(bodyData)
+            }
+
+            markNeedsDoH(host)
+            return Response(data: bodyData, statusCode: statusCode, headers: respHeaders, finalURL: currentURL)
+        }
+        return nil
+    }
+
+    private func decodeChunked(_ data: Data) -> Data {
+        var out = Data()
+        var idx = 0
+        let crlf = Data([13, 10])
+        while idx < data.count {
+            guard let lineEnd = data.range(of: crlf, in: idx..<data.count) else { break }
+            let sizeStr = String(data: data.subdata(in: idx..<lineEnd.lowerBound), encoding: .ascii)?
+                .components(separatedBy: ";").first?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard let chunkSize = Int(sizeStr, radix: 16) else { break }
+            idx = lineEnd.upperBound
+            if chunkSize == 0 { break }
+            let endIdx = min(idx + chunkSize, data.count)
+            out.append(data.subdata(in: idx..<endIdx))
+            idx = endIdx + 2
+        }
+        return out
+    }
+}
 
 func base64URLEncode(_ text: String) -> String {
     Data(text.utf8).base64EncodedString()

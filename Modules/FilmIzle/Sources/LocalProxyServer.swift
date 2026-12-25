@@ -17,6 +17,7 @@ final class LocalProxyServer {
     private let authLock = NSLock()
     private var upstreamCookieHeader = ""
     private var upstreamReferer = ""
+    private var sessionAuth: [String: (cookieHeader: String, referer: String)] = [:]
 
     /// Only enabled in automated tests to proxy a local test upstream server.
     var allowLoopbackUpstream = false
@@ -36,16 +37,25 @@ final class LocalProxyServer {
         self.urlSession = URLSession(configuration: cfg)
     }
 
-    func setUpstreamAuth(cookieHeader: String, referer: String) {
+    func setUpstreamAuth(sessionID: String? = nil, cookieHeader: String, referer: String) {
         authLock.lock()
-        upstreamCookieHeader = cookieHeader
-        upstreamReferer = referer
+        if let sid = sessionID, !sid.isEmpty {
+            sessionAuth[sid] = (cookieHeader, referer)
+        } else {
+            upstreamCookieHeader = cookieHeader
+            upstreamReferer = referer
+        }
         authLock.unlock()
     }
 
-    private func getUpstreamAuth() -> (String, String) {
+    private func getUpstreamAuth(for sessionID: String?) -> (String, String) {
         authLock.lock()
-        let pair = (upstreamCookieHeader, upstreamReferer)
+        let pair: (String, String)
+        if let sid = sessionID, !sid.isEmpty, let scoped = sessionAuth[sid] {
+            pair = scoped
+        } else {
+            pair = (upstreamCookieHeader, upstreamReferer)
+        }
         authLock.unlock()
         return pair
     }
@@ -162,7 +172,11 @@ final class LocalProxyServer {
 
     func shutdownAndCleanup() {
         stop()
-        setUpstreamAuth(cookieHeader: "", referer: "")
+        authLock.lock()
+        upstreamCookieHeader = ""
+        upstreamReferer = ""
+        sessionAuth.removeAll()
+        authLock.unlock()
         urlSession.getAllTasks { tasks in
             tasks.forEach { $0.cancel() }
         }
@@ -170,6 +184,9 @@ final class LocalProxyServer {
     }
 
     func cleanupOld(keeping sessionID: String) {
+        authLock.lock()
+        sessionAuth = sessionAuth.filter { $0.key == sessionID }
+        authLock.unlock()
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(at: rootDir, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
         for item in items where item.lastPathComponent != sessionID {
@@ -182,8 +199,12 @@ final class LocalProxyServer {
         URL(string: "http://127.0.0.1:\(port)/\(sessionID)/master.m3u8")!
     }
 
-    func proxySegmentURL(for remoteURL: String, route: String = "seg.ts") -> String {
-        "http://127.0.0.1:\(port)/\(route)?u=\(base64URLEncode(remoteURL))"
+    func proxySegmentURL(for remoteURL: String, route: String = "seg.ts", sessionID: String? = nil) -> String {
+        if let sid = sessionID, !sid.isEmpty {
+            let encSid = sid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sid
+            return "http://127.0.0.1:\(port)/\(route)?s=\(encSid)&u=\(base64URLEncode(remoteURL))"
+        }
+        return "http://127.0.0.1:\(port)/\(route)?u=\(base64URLEncode(remoteURL))"
     }
 
     private func acceptPendingConnections(on fd: Int32) {
@@ -343,9 +364,13 @@ final class LocalProxyServer {
 
     private func handleSegmentProxy(fd: Int32, route: String, query: String, rangeHeader: String?, isHead: Bool) {
         var encoded: String?
+        var sessionID: String?
         for pair in query.components(separatedBy: "&") {
             let kv = pair.components(separatedBy: "=")
-            if kv.count == 2 && kv[0] == "u" { encoded = kv[1]; break }
+            if kv.count == 2 {
+                if kv[0] == "u" { encoded = kv[1] }
+                else if kv[0] == "s" { sessionID = kv[1].removingPercentEncoding ?? kv[1] }
+            }
         }
         guard let enc = encoded,
               let remoteStr = base64URLDecode(enc),
@@ -364,67 +389,109 @@ final class LocalProxyServer {
             }
         }
 
-        var req = URLRequest(url: remoteURL)
-        req.httpMethod = isHead ? "HEAD" : "GET"
-        req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
-        let (cookieHdr, ref) = getUpstreamAuth()
+        var upstreamHeaders: [String: String] = ["User-Agent": kDesktopUserAgent]
+        let (cookieHdr, ref) = getUpstreamAuth(for: sessionID)
         if host.contains("hdfilmkedisi") && !cookieHdr.isEmpty {
-            req.setValue(cookieHdr, forHTTPHeaderField: "Cookie")
+            upstreamHeaders["Cookie"] = cookieHdr
         }
         if !ref.isEmpty {
-            req.setValue(ref, forHTTPHeaderField: "Referer")
-            if let refURL = URL(string: ref), let rScheme = refURL.scheme, let rHost = refURL.host {
-                req.setValue("\(rScheme)://\(rHost)", forHTTPHeaderField: "Origin")
-            }
+            upstreamHeaders["Referer"] = ref
         }
-        if let rng = rangeHeader { req.setValue(rng, forHTTPHeaderField: "Range") }
+        if let rng = rangeHeader {
+            upstreamHeaders["Range"] = rng
+        }
 
         var fetchedData: Data?
-        var fetchedResp: HTTPURLResponse?
-        for attempt in 0...3 {
-            let sem = DispatchSemaphore(value: 0)
-            var tryData: Data?
-            var tryResp: HTTPURLResponse?
-            let task = urlSession.dataTask(with: req) { data, resp, _ in
-                tryData = data
-                tryResp = resp as? HTTPURLResponse
-                sem.signal()
+        var fetchedStatus: Int?
+        var fetchedCT = ""
+        var fetchedContentRange: String?
+        var fetchedContentLength: String?
+
+        let methodStr = isHead ? "HEAD" : "GET"
+        let useDoHFirst = (!isLoopback && scheme == "https" && DoHHTTPClient.shared.shouldUseDoHFirst(for: host))
+
+        if useDoHFirst {
+            for attempt in 0...2 {
+                if let resp = DoHHTTPClient.shared.performRequest(url: remoteURL, method: methodStr, headers: upstreamHeaders, timeout: 10) {
+                    fetchedStatus = resp.statusCode
+                    fetchedData = resp.data
+                    fetchedCT = (resp.headers["content-type"] ?? "").lowercased()
+                    fetchedContentRange = resp.headers["content-range"]
+                    fetchedContentLength = resp.headers["content-length"]
+                    if resp.statusCode < 500 { break }
+                }
+                if attempt < 2 { Thread.sleep(forTimeInterval: 0.15) }
             }
-            task.resume()
-            if sem.wait(timeout: .now() + 14) == .timedOut {
-                task.cancel()
-                if attempt < 3 { Thread.sleep(forTimeInterval: 0.15); continue }
-                sendResponse(fd: fd, status: 504, reason: "Gateway Timeout", headers: [:], body: Data(), isHead: isHead)
-                return
+        } else {
+            var req = URLRequest(url: remoteURL)
+            req.httpMethod = methodStr
+            for (k, v) in upstreamHeaders { req.setValue(v, forHTTPHeaderField: k) }
+
+            var hadNetworkFailure = false
+            for attempt in 0...2 {
+                let sem = DispatchSemaphore(value: 0)
+                var tryData: Data?
+                var tryResp: HTTPURLResponse?
+                var tryErr: Error?
+                let task = urlSession.dataTask(with: req) { data, resp, err in
+                    tryData = data
+                    tryResp = resp as? HTTPURLResponse
+                    tryErr = err
+                    sem.signal()
+                }
+                task.resume()
+                if sem.wait(timeout: .now() + 9) == .timedOut {
+                    task.cancel()
+                    hadNetworkFailure = true
+                    if attempt < 2 { Thread.sleep(forTimeInterval: 0.15); continue }
+                    break
+                }
+                if tryErr != nil || tryResp == nil {
+                    hadNetworkFailure = true
+                    if attempt < 2 { Thread.sleep(forTimeInterval: 0.15); continue }
+                    break
+                }
+                if let r = tryResp {
+                    fetchedStatus = r.statusCode
+                    fetchedData = tryData
+                    fetchedCT = (r.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                    fetchedContentRange = r.value(forHTTPHeaderField: "Content-Range")
+                    fetchedContentLength = r.value(forHTTPHeaderField: "Content-Length")
+                    if r.statusCode < 500 { break }
+                }
+                if attempt < 2 { Thread.sleep(forTimeInterval: 0.15) }
             }
-            if let r = tryResp, r.statusCode < 500 {
-                fetchedData = tryData; fetchedResp = r; break
+
+            if fetchedStatus == nil && hadNetworkFailure && !isLoopback && scheme == "https" {
+                if let resp = DoHHTTPClient.shared.performRequest(url: remoteURL, method: methodStr, headers: upstreamHeaders, timeout: 10) {
+                    fetchedStatus = resp.statusCode
+                    fetchedData = resp.data
+                    fetchedCT = (resp.headers["content-type"] ?? "").lowercased()
+                    fetchedContentRange = resp.headers["content-range"]
+                    fetchedContentLength = resp.headers["content-length"]
+                }
             }
-            fetchedData = tryData; fetchedResp = tryResp
-            if attempt < 3 { Thread.sleep(forTimeInterval: 0.15) }
         }
 
-        guard let httpResp = fetchedResp else {
+        guard let status = fetchedStatus else {
             sendResponse(fd: fd, status: 502, reason: "Bad Gateway", headers: [:], body: Data(), isHead: isHead)
             return
         }
 
-        let status = httpResp.statusCode
-        let upCT = (httpResp.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         let contentType: String
         if route == "/seg.key" { contentType = "application/octet-stream" }
-        else if route == "/seg.mp4" || upCT.contains("mp4") { contentType = "video/mp4" }
-        else if route == "/seg.ts" || upCT.contains("image/") || upCT.contains("text/") || remoteStr.lowercased().hasSuffix(".jpg") {
+        else if route == "/seg.mp4" || fetchedCT.contains("mp4") { contentType = "video/mp4" }
+        else if route == "/seg.ts" || fetchedCT.contains("image/") || fetchedCT.contains("text/") || remoteStr.lowercased().hasSuffix(".jpg") {
             contentType = "video/mp2t"
-        } else { contentType = upCT.isEmpty ? "video/mp2t" : upCT }
+        } else { contentType = fetchedCT.isEmpty ? "video/mp2t" : fetchedCT }
 
         var headers: [String: String] = [
             "Content-Type": contentType,
             "Accept-Ranges": "bytes",
             "Cache-Control": "public, max-age=3600"
         ]
-        if let cr = httpResp.value(forHTTPHeaderField: "Content-Range") { headers["Content-Range"] = cr }
-        if isHead, let cl = httpResp.value(forHTTPHeaderField: "Content-Length") { headers["Content-Length"] = cl }
+        if let cr = fetchedContentRange { headers["Content-Range"] = cr }
+        if isHead, let cl = fetchedContentLength { headers["Content-Length"] = cl }
         let body = isHead ? Data() : (fetchedData ?? Data())
         let reason = HTTPURLResponse.localizedString(forStatusCode: status).capitalized
         sendResponse(fd: fd, status: status, reason: reason, headers: headers, body: body, isHead: isHead)

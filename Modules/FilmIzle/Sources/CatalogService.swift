@@ -96,11 +96,15 @@ final class CatalogService {
     private let diziFinder = DiziDomainFinder()
     private let dizipalFinder = DizipalDomainFinder()
     private let dizipalOrjFinder = DizipalOrjDomainFinder()
+    private let ddiziFinder = DDiziBoxDomainFinder()
 
     private var hfkBase: String { RemoteConfigManager.shared.hdFilmKedisiBase }
     private var hfkHome: String { hfkBase + "/" }
-    private var ddiziBase: String { RemoteConfigManager.shared.ddiziBoxBase }
-    private var ddiziHome: String { ddiziBase + "/" }
+    private var ddiziHome: String { ddiziFinder.resolveLatestURL() }
+    private var ddiziBase: String {
+        let h = ddiziHome
+        return h.hasSuffix("/") ? String(h.dropLast()) : h
+    }
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -123,23 +127,49 @@ final class CatalogService {
         return resolved.absoluteString
     }
 
-    private func fetchHTML(_ urlString: String, referer: String) -> String? {
+    private func fetchHTML(_ urlString: String, referer: String, extraHeaders: [String: String] = [:]) -> String? {
         guard let url = URL(string: urlString) else { return nil }
+        let host = url.host?.lowercased() ?? ""
+        var headers: [String: String] = [
+            "User-Agent": kDesktopUserAgent,
+            "Referer": referer,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"
+        ]
+        for (k, v) in extraHeaders { headers[k] = v }
+
+        if url.scheme?.lowercased() == "https", DoHHTTPClient.shared.shouldUseDoHFirst(for: host) {
+            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "GET", headers: headers, timeout: 12),
+               (200...299).contains(resp.statusCode) {
+                return String(decoding: resp.data, as: UTF8.self)
+            }
+        }
+
         var req = URLRequest(url: url)
-        req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue(referer, forHTTPHeaderField: "Referer")
-        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        req.setValue("tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7", forHTTPHeaderField: "Accept-Language")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let sem = DispatchSemaphore(value: 0)
         var out: String?
-        session.dataTask(with: req) { data, resp, _ in
+        var directFailed = false
+        let task = session.dataTask(with: req) { data, resp, err in
+            defer { sem.signal() }
+            if err != nil { directFailed = true; return }
             if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), let d = data {
                 out = String(decoding: d, as: UTF8.self)
             }
-            sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 13)
-        return out
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + 12) == .timedOut {
+            task.cancel()
+            directFailed = true
+        }
+        if let result = out { return result }
+        if directFailed && url.scheme?.lowercased() == "https" {
+            if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "GET", headers: headers, timeout: 12),
+               (200...299).contains(resp.statusCode) {
+                return String(decoding: resp.data, as: UTF8.self)
+            }
+        }
+        return nil
     }
 
     private func isChallengeHTML(_ html: String?) -> Bool {
@@ -148,7 +178,15 @@ final class CatalogService {
     }
 
     private func fetchDizipalContent(_ urlString: String, referer: String, asText: Bool = false) -> String? {
-        let direct = fetchHTML(urlString, referer: referer)
+        let extra: [String: String] = asText
+            ? ["Accept": "application/json, text/plain, */*"]
+            : [
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Site": "same-origin"
+            ]
+        let direct = fetchHTML(urlString, referer: referer, extraHeaders: extra)
         if let d = direct, !isChallengeHTML(d) { return d }
         return WebViewHTMLFetcher.shared.fetch(urlString: urlString, asText: asText) ?? direct
     }

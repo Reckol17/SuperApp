@@ -1,5 +1,60 @@
 import Foundation
 
+private func probeURLWithDoH(
+    session: URLSession,
+    url: URL,
+    headers: [String: String],
+    timeout: TimeInterval
+) -> (status: Int, body: String, finalURL: URL)? {
+    let host = url.host?.lowercased() ?? ""
+
+    func runDoH() -> (Int, String, URL)? {
+        guard let resp = DoHHTTPClient.shared.performRequest(url: url, method: "GET", headers: headers, timeout: timeout) else {
+            return nil
+        }
+        let snippet = String(decoding: resp.data.prefix(32000), as: UTF8.self)
+        return (resp.statusCode, snippet, resp.finalURL)
+    }
+
+    if DoHHTTPClient.shared.shouldUseDoHFirst(for: host) {
+        return runDoH()
+    }
+
+    var req = URLRequest(url: url)
+    req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
+    for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+
+    let sem = DispatchSemaphore(value: 0)
+    var directResult: (Int, String, URL)?
+    var directFailed = false
+    let task = session.dataTask(with: req) { data, resp, err in
+        defer { sem.signal() }
+        if err != nil {
+            directFailed = true
+            return
+        }
+        if let http = resp as? HTTPURLResponse, let d = data {
+            let snippet = String(decoding: d.prefix(32000), as: UTF8.self)
+            directResult = (http.statusCode, snippet, http.url ?? url)
+        } else {
+            directFailed = true
+        }
+    }
+    task.resume()
+    if sem.wait(timeout: .now() + timeout) == .timedOut {
+        task.cancel()
+        directFailed = true
+    }
+
+    if let ok = directResult, (200...399).contains(ok.0) {
+        return ok
+    }
+    if directFailed {
+        return runDoH()
+    }
+    return directResult
+}
+
 final class DiziDomainFinder {
     private let lastNumKey = "FilmIzle.DiziLastDomainNum"
     private let lastURLKey = "FilmIzle.DiziLastDomainURL"
@@ -10,31 +65,32 @@ final class DiziDomainFinder {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 4
         cfg.timeoutIntervalForResource = 5
+        cfg.urlCache = nil
         return URLSession(configuration: cfg)
     }()
 
+    static func clearCache() {
+        memLock.lock()
+        memCache = nil
+        memLock.unlock()
+    }
+
     private func probe(num: Int) -> (Int, String)? {
         guard let url = URL(string: "https://dizi\(num).life/") else { return nil }
-        var req = URLRequest(url: url)
-        req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
-        let sem = DispatchSemaphore(value: 0)
-        var found: (Int, String)?
-        let task = session.dataTask(with: req) { data, resp, _ in
-            defer { sem.signal() }
-            guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let d = data else { return }
-            let snippet = String(decoding: d.prefix(25000), as: UTF8.self).lowercased()
-            if snippet.contains("dizi.life") || snippet.contains("diziler ve filmler") {
-                if let finalURL = http.url, let scheme = finalURL.scheme, let host = finalURL.host {
-                    let realNum = Int(firstRegexMatch("dizi(\\d+)\\.life", in: host) ?? "") ?? num
-                    found = (realNum, "\(scheme)://\(host)/")
-                } else {
-                    found = (num, "https://dizi\(num).life/")
-                }
-            }
+        guard let res = probeURLWithDoH(
+            session: session,
+            url: url,
+            headers: ["User-Agent": kDesktopUserAgent],
+            timeout: 4.5
+        ), res.status == 200 else { return nil }
+        let snippet = res.body.lowercased()
+        if snippet.contains("dizi.life") || snippet.contains("diziler ve filmler") {
+            let host = res.finalURL.host?.lowercased() ?? "dizi\(num).life"
+            let scheme = res.finalURL.scheme ?? "https"
+            let realNum = Int(firstRegexMatch("dizi(\\d+)\\.life", in: host) ?? "") ?? num
+            return (realNum, "\(scheme)://\(host)/")
         }
-        task.resume()
-        if sem.wait(timeout: .now() + 5) == .timedOut { task.cancel() }
-        return found
+        return nil
     }
 
     func resolveLatestURL() -> String {
@@ -45,7 +101,7 @@ final class DiziDomainFinder {
         Self.memLock.unlock()
 
         let remoteStr = RemoteConfigManager.shared.currentSites().dizilife
-        let remoteNum = Int(firstRegexMatch("dizi(\\d+)\\.life", in: remoteStr) ?? "") ?? 90
+        let remoteNum = Int(firstRegexMatch("dizi(\\d+)\\.life", in: remoteStr) ?? "") ?? 91
         let defaults = UserDefaults.standard
         let savedNum = defaults.integer(forKey: lastNumKey)
         let base = max(savedNum, remoteNum)
@@ -58,8 +114,8 @@ final class DiziDomainFinder {
         }
 
         var candidates: [Int] = []
-        for i in 1...8 { candidates.append(base + i) }
-        for i in 1...2 where base - i > 0 { candidates.append(base - i) }
+        for i in 1...10 { candidates.append(base + i) }
+        for i in 1...3 where base - i > 0 { candidates.append(base - i) }
 
         let group = DispatchGroup()
         let lock = NSLock()
@@ -75,7 +131,7 @@ final class DiziDomainFinder {
                 }
             }
         }
-        _ = group.wait(timeout: .now() + 8)
+        _ = group.wait(timeout: .now() + 9)
         if let w = winner {
             defaults.set(w.0, forKey: lastNumKey)
             defaults.set(w.1, forKey: lastURLKey)
@@ -94,32 +150,41 @@ final class DizipalDomainFinder {
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 3
-        cfg.timeoutIntervalForResource = 4
+        cfg.timeoutIntervalForRequest = 4
+        cfg.timeoutIntervalForResource = 5
+        cfg.urlCache = nil
         return URLSession(configuration: cfg)
     }()
 
+    static func clearCache() {
+        memLock.lock()
+        memCache = nil
+        memLock.unlock()
+    }
+
     private func probe(num: Int) -> (Int, String)? {
         guard let url = URL(string: "https://dizipal\(num).com/") else { return nil }
-        var req = URLRequest(url: url)
-        req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
-        let sem = DispatchSemaphore(value: 0)
-        var found: (Int, String)?
-        let task = session.dataTask(with: req) { data, resp, _ in
-            if let http = resp as? HTTPURLResponse, (200...399).contains(http.statusCode), let d = data {
-                let body = String(decoding: d.prefix(25000), as: UTF8.self).lowercased()
-                if body.contains("dizipal") {
-                    let finalURL = http.url ?? url
-                    let hostStr = finalURL.host?.lowercased() ?? "dizipal\(num).com"
-                    let realNum = Int(firstRegexMatch("dizipal(\\d+)\\.com", in: hostStr) ?? "") ?? num
-                    found = (realNum, "\(finalURL.scheme ?? "https")://\(hostStr)/")
+        let headers = [
+            "User-Agent": kDesktopUserAgent,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none"
+        ]
+        guard let res = probeURLWithDoH(session: session, url: url, headers: headers, timeout: 5.0),
+              (200...399).contains(res.status) else { return nil }
+        let body = res.body.lowercased()
+        if body.contains("dizipal") {
+            let hostStr = res.finalURL.host?.lowercased() ?? "dizipal\(num).com"
+            var realNum = Int(firstRegexMatch("dizipal(\\d+)\\.com", in: hostStr) ?? "") ?? num
+            for m in allRegexMatches("https?://dizipal(\\d+)\\.com", in: body, options: [.caseInsensitive]) {
+                if let r = Range(m.range(at: 1), in: body), let n = Int(body[r]), n >= 2100, n > realNum {
+                    realNum = n
                 }
             }
-            sem.signal()
+            return (realNum, "https://dizipal\(realNum).com/")
         }
-        task.resume()
-        if sem.wait(timeout: .now() + 3.5) == .timedOut { task.cancel() }
-        return found
+        return nil
     }
 
     func resolveLatestURL() -> String {
@@ -130,10 +195,10 @@ final class DizipalDomainFinder {
         Self.memLock.unlock()
 
         let remoteStr = RemoteConfigManager.shared.currentSites().dizipal
-        let remoteNum = Int(firstRegexMatch("dizipal(\\d+)\\.com", in: remoteStr) ?? "") ?? 2168
+        let remoteNum = Int(firstRegexMatch("dizipal(\\d+)\\.com", in: remoteStr) ?? "") ?? 2169
         let defaults = UserDefaults.standard
         let saved = defaults.integer(forKey: lastNumKey)
-        let base = max(saved >= 2100 ? saved : 2168, remoteNum)
+        let base = max(saved >= 2100 ? saved : 2169, remoteNum)
 
         if let hit = probe(num: base) {
             defaults.set(hit.0, forKey: lastNumKey)
@@ -142,8 +207,8 @@ final class DizipalDomainFinder {
             return hit.1
         }
         var candidates: [Int] = []
-        for i in 1...8 { candidates.append(base + i) }
-        for i in 1...2 where base - i > 0 { candidates.append(base - i) }
+        for i in 1...10 { candidates.append(base + i) }
+        for i in 1...3 where base - i >= 2100 { candidates.append(base - i) }
         let grp = DispatchGroup()
         let lock = NSLock()
         var winner: (Int, String)?
@@ -158,7 +223,7 @@ final class DizipalDomainFinder {
                 }
             }
         }
-        _ = grp.wait(timeout: .now() + 8)
+        _ = grp.wait(timeout: .now() + 9)
         if let w = winner {
             defaults.set(w.0, forKey: lastNumKey)
             defaults.set(w.1, forKey: lastURLKey)
@@ -177,36 +242,38 @@ final class DizipalOrjDomainFinder {
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 3
-        cfg.timeoutIntervalForResource = 4
+        cfg.timeoutIntervalForRequest = 4
+        cfg.timeoutIntervalForResource = 5
+        cfg.urlCache = nil
         return URLSession(configuration: cfg)
     }()
 
+    static func clearCache() {
+        memLock.lock()
+        memCache = nil
+        memLock.unlock()
+    }
+
     private func probeDomain(_ num: Int) -> (Int, String)? {
-        guard let url = URL(string: "https://dizipalorjinal\(num).com/") else { return nil }
-        var req = URLRequest(url: url)
-        req.setValue(kDesktopUserAgent, forHTTPHeaderField: "User-Agent")
-        let sem = DispatchSemaphore(value: 0)
-        var out: (Int, String)?
-        let task = session.dataTask(with: req) { data, resp, _ in
-            if let http = resp as? HTTPURLResponse, (200...399).contains(http.statusCode), let d = data {
-                let body = String(decoding: d.prefix(32000), as: UTF8.self).lowercased()
-                if body.contains("dizipal") || body.contains("diziler") {
-                    let finalURL = http.url ?? url
-                    let hostStr = finalURL.host?.lowercased() ?? "dizipalorjinal\(num).com"
-                    let hostNum = Int(firstRegexMatch("dizipalorjinal(\\d+)\\.com", in: hostStr) ?? "") ?? num
-                    var best = hostNum
-                    for m in allRegexMatches("https?://dizipalorjinal(\\d+)\\.com", in: body, options: [.caseInsensitive]) {
-                        if let r = Range(m.range(at: 1), in: body), let n = Int(body[r]), n > best { best = n }
-                    }
-                    out = (best, "https://dizipalorjinal\(best).com/")
-                }
+        let urlStr = "https://dizipalorjinal\(num).com/"
+        guard let url = URL(string: urlStr) else { return nil }
+        let headers = [
+            "User-Agent": kDesktopUserAgent,
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            "Referer": urlStr
+        ]
+        guard let res = probeURLWithDoH(session: session, url: url, headers: headers, timeout: 5.0),
+              (200...399).contains(res.status) else { return nil }
+        let body = res.body.lowercased()
+        if body.contains("dizipal") || body.contains("diziler") {
+            let hostStr = res.finalURL.host?.lowercased() ?? "dizipalorjinal\(num).com"
+            var best = Int(firstRegexMatch("dizipalorjinal(\\d+)\\.com", in: hostStr) ?? "") ?? num
+            for m in allRegexMatches("https?://dizipalorjinal(\\d+)\\.com", in: body, options: [.caseInsensitive]) {
+                if let r = Range(m.range(at: 1), in: body), let n = Int(body[r]), n > best { best = n }
             }
-            sem.signal()
+            return (best, "https://dizipalorjinal\(best).com/")
         }
-        task.resume()
-        if sem.wait(timeout: .now() + 3.5) == .timedOut { task.cancel() }
-        return out
+        return nil
     }
 
     func resolveLatestURL() -> String {
@@ -217,10 +284,10 @@ final class DizipalOrjDomainFinder {
         Self.memLock.unlock()
 
         let remoteStr = RemoteConfigManager.shared.currentSites().dizipalorj
-        let remoteNum = Int(firstRegexMatch("dizipalorjinal(\\d+)\\.com", in: remoteStr) ?? "") ?? 34
+        let remoteNum = Int(firstRegexMatch("dizipalorjinal(\\d+)\\.com", in: remoteStr) ?? "") ?? 35
         let defaults = UserDefaults.standard
         let saved = defaults.integer(forKey: lastNumKey)
-        let base = max(saved >= 34 ? saved : 34, remoteNum)
+        let base = max(saved >= 34 ? saved : 35, remoteNum)
 
         if let hit = probeDomain(base) {
             defaults.set(hit.0, forKey: lastNumKey)
@@ -229,8 +296,8 @@ final class DizipalOrjDomainFinder {
             return hit.1
         }
         var candidates: [Int] = []
-        for i in 1...8 { candidates.append(base + i) }
-        for i in 1...2 where base - i > 0 { candidates.append(base - i) }
+        for i in 1...10 { candidates.append(base + i) }
+        for i in 1...3 where base - i > 0 { candidates.append(base - i) }
         let grp = DispatchGroup()
         let lock = NSLock()
         var winner: (Int, String)?
@@ -238,12 +305,14 @@ final class DizipalOrjDomainFinder {
             grp.enter()
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { grp.leave() }
+                lock.lock(); let done = (winner != nil); lock.unlock()
+                if done { return }
                 if let hit = self.probeDomain(n) {
                     lock.lock(); if winner == nil { winner = hit }; lock.unlock()
                 }
             }
         }
-        _ = grp.wait(timeout: .now() + 8)
+        _ = grp.wait(timeout: .now() + 9)
         if let w = winner {
             defaults.set(w.0, forKey: lastNumKey)
             defaults.set(w.1, forKey: lastURLKey)
@@ -251,5 +320,54 @@ final class DizipalOrjDomainFinder {
             return w.1
         }
         return defaults.string(forKey: lastURLKey) ?? (remoteStr.hasSuffix("/") ? remoteStr : "\(remoteStr)/")
+    }
+}
+
+final class DDiziBoxDomainFinder {
+    private static var memCache: (String, TimeInterval)?
+    private static let memLock = NSLock()
+
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 4
+        cfg.timeoutIntervalForResource = 5
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg)
+    }()
+
+    static func clearCache() {
+        memLock.lock()
+        memCache = nil
+        memLock.unlock()
+    }
+
+    func resolveLatestURL() -> String {
+        Self.memLock.lock()
+        if let c = Self.memCache, Date().timeIntervalSince1970 - c.1 < 600 {
+            Self.memLock.unlock(); return c.0
+        }
+        Self.memLock.unlock()
+
+        let configured = RemoteConfigManager.shared.ddiziBoxBase
+        var candidates = [configured, "https://ddizibox.live", "https://ddizibox.icu"]
+        var unique: [String] = []
+        for c in candidates {
+            let trimmed = c.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !trimmed.isEmpty && !unique.contains(trimmed) { unique.append(trimmed) }
+        }
+
+        for cand in unique {
+            guard let url = URL(string: cand + "/") else { continue }
+            if let res = probeURLWithDoH(session: session, url: url, headers: ["User-Agent": kDesktopUserAgent], timeout: 4.5),
+               (200...399).contains(res.status),
+               let scheme = res.finalURL.scheme, let host = res.finalURL.host {
+                let resolved = "\(scheme)://\(host)/"
+                Self.memLock.lock()
+                Self.memCache = (resolved, Date().timeIntervalSince1970)
+                Self.memLock.unlock()
+                return resolved
+            }
+        }
+        return unique.first.map { $0 + "/" } ?? "https://ddizibox.live/"
     }
 }
