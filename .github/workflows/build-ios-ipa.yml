@@ -4,16 +4,57 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner"
+        required: false
+        default: "macos-14"
+        type: choice
+        options:
+          - macos-14
+          - macos-15
+          - macos-latest
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-ipa:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-14' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Cache XcodeGen
+        id: cache-xcodegen
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/xcodegen
+          key: ${{ runner.os }}-xcodegen-latest-v1
+
+      - name: Install XcodeGen (Binary)
+        run: |
+          set -euo pipefail
+          if [ ! -x /usr/local/xcodegen/bin/xcodegen ]; then
+            rm -rf /usr/local/xcodegen /tmp/xcodegen.zip /tmp/xcodegen_unpack
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+            unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen_unpack
+            if [ -d /tmp/xcodegen_unpack/xcodegen ]; then
+              sudo mv /tmp/xcodegen_unpack/xcodegen /usr/local/xcodegen
+            else
+              sudo mkdir -p /usr/local/xcodegen
+              sudo mv /tmp/xcodegen_unpack/* /usr/local/xcodegen/
+            fi
+            rm -rf /tmp/xcodegen.zip /tmp/xcodegen_unpack
+          fi
+          sudo chmod +x /usr/local/xcodegen/bin/xcodegen
+          sudo ln -sf /usr/local/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          if [ -d /usr/local/xcodegen/share/xcodegen ]; then
+            sudo mkdir -p /usr/local/share
+            sudo ln -sfn /usr/local/xcodegen/share/xcodegen /usr/local/share/xcodegen
+          fi
+          xcodegen --version
 
       - name: Generate Xcode Project
         run: xcodegen generate
