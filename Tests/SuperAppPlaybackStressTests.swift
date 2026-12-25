@@ -219,6 +219,7 @@ final class SuperAppPlaybackStressTests: XCTestCase {
     override func setUpWithError() throws {
         try super.setUpWithError()
         LocalProxyServer.shared.allowLoopbackUpstream = true
+        KickLocalProxyServer.shared.allowLoopbackUpstream = true
         sampleMP4Data = try TestMediaFactory.generateTestMP4Data(durationSeconds: 2.0, fps: 15)
         XCTAssertGreaterThan(sampleMP4Data.count, 1024, "Generated MP4 must be non-trivial")
 
@@ -227,6 +228,7 @@ final class SuperAppPlaybackStressTests: XCTestCase {
         // Fake TS segment disguised as image/jpeg (mirrors real HDFilmKedisi CDN behavior)
         let fakeSegment = Data((0..<8192).map { UInt8($0 & 0xFF) })
         upstream.setRoute("/seg0.jpg", contentType: "image/jpeg", data: fakeSegment)
+        upstream.setRoute("/kick_seg0.ts", contentType: "application/octet-stream", data: fakeSegment)
         try upstream.start()
     }
 
@@ -235,6 +237,8 @@ final class SuperAppPlaybackStressTests: XCTestCase {
         upstream = nil
         LocalProxyServer.shared.allowLoopbackUpstream = false
         LocalProxyServer.shared.shutdownAndCleanup()
+        KickLocalProxyServer.shared.allowLoopbackUpstream = false
+        KickIzleModule.shutdown()
         try super.tearDownWithError()
     }
 
@@ -518,5 +522,318 @@ final class SuperAppPlaybackStressTests: XCTestCase {
         XCTAssertEqual(htmlUnescapeBasic("Bölüm &#x27;Özel&#x27; &amp; &quot;Final&quot;"), "Bölüm 'Özel' & \"Final\"")
         XCTAssertEqual(htmlUnescapeBasic("Test &#8217;2026&#8217; &ndash; &lt;HD&gt;"), "Test ’2026’ – <HD>")
         XCTAssertEqual(htmlUnescapeBasic("Düz Başlık"), "Düz Başlık")
+    }
+
+    // MARK: - KickIzle Mandatory Stress Tests (Tests 8–11)
+
+    // MARK: Test 8 — KickIzle API/JSON/HLS Parser & Error/Timeout Handling
+    func test8_KickIzleAPIJSONHLSParserAndErrorHandling() throws {
+        // 1) Channel Info JSON parse (including live + chatroom)
+        let chJSON = """
+        {
+          "id": 24783370,
+          "slug": "hype",
+          "followers_count": 597031,
+          "playback_url": "https://example.live-video.net/master.m3u8",
+          "chatroom": {"id": 24495088},
+          "user": {"username": "Hype", "profile_pic": "https://kick.com/hype.jpg", "bio": "VOD"},
+          "livestream": {"is_live": true, "session_title": "Gece Yayını", "viewer_count": 4200, "categories": [{"name": "Just Chatting"}]}
+        }
+        """
+        let ch = KickService.parseChannelInfo(data: Data(chJSON.utf8))
+        XCTAssertNotNil(ch)
+        XCTAssertEqual(ch?.id, 24783370)
+        XCTAssertEqual(ch?.username, "Hype")
+        XCTAssertEqual(ch?.followersCount, 597031)
+        XCTAssertEqual(ch?.isLive, true)
+        XCTAssertEqual(ch?.chatroomID, 24495088)
+        XCTAssertEqual(ch?.liveCategory, "Just Chatting")
+
+        // 2) VOD v1 JSON parse
+        let vodJSON = """
+        {
+          "data": [{
+            "id": "01a2a494-a618-763c-ac8d-8ed668f673f7",
+            "title": "Test Yayını",
+            "duration": 7200,
+            "viewer_count": 12500,
+            "start_time": "2026-12-23T20:25:35Z",
+            "thumbnail": {"src": "https://web.kick.com/thumb.jpg"},
+            "category": {"name": "Knight Online"},
+            "channel": {"slug": "hype"},
+            "recording_url": ""
+          }]
+        }
+        """
+        let vods = KickService.parseV1ChannelVideos(data: Data(vodJSON.utf8))
+        XCTAssertEqual(vods.count, 1)
+        XCTAssertEqual(vods[0].uuid, "01a2a494-a618-763c-ac8d-8ed668f673f7")
+        XCTAssertEqual(vods[0].durationSec, 7200)
+        XCTAssertEqual(vods[0].category, "Knight Online")
+
+        // 3) Chat messages + Emote parsing
+        let chatJSON = """
+        {
+          "data": {
+            "messages": [{
+              "id": "msg-1",
+              "content": "Selam [emote:37226:KEKW] harika yayın!",
+              "created_at": "2026-12-25T16:00:00Z",
+              "sender": {"username": "ModAli", "identity": {"color": "#53fc18", "badges": [{"type": "moderator", "text": "Moderator"}]}}
+            }]
+          }
+        }
+        """
+        let msgs = KickService.parseChatMessages(data: Data(chatJSON.utf8))
+        XCTAssertEqual(msgs.count, 1)
+        XCTAssertEqual(msgs[0].username, "ModAli")
+        XCTAssertEqual(msgs[0].segments.count, 3)
+        XCTAssertEqual(msgs[0].segments[1], .emote(id: "37226", name: "KEKW"))
+
+        // 4) HTML m3u8 extraction + Master playlist variant parsing & quality selection
+        let html = #"{"source":"https:\/\/stream.kick.com\/abc\/media\/hls\/master.m3u8"}"#
+        let extractedM3U8 = KickHLSParser.extractM3U8FromHTML(html)
+        XCTAssertEqual(extractedM3U8, "https://stream.kick.com/abc/media/hls/master.m3u8")
+
+        let masterText = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,VIDEO="1080p60"
+        1080p60/playlist.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1280x720,VIDEO="720p60"
+        720p60/playlist.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=852x480,VIDEO="480p"
+        480p/playlist.m3u8
+        """
+        let variants = KickHLSParser.parseMasterM3U8(masterText, baseURL: "https://stream.kick.com/abc/media/hls/master.m3u8")
+        XCTAssertEqual(variants.count, 3)
+        XCTAssertEqual(variants[0].label, "1080p60")
+        XCTAssertEqual(variants[0].url, "https://stream.kick.com/abc/media/hls/1080p60/playlist.m3u8")
+        XCTAssertEqual(KickHLSParser.chooseVariant(from: variants, preferredQuality: "720p60")?.label, "720p60")
+        XCTAssertEqual(KickHLSParser.chooseVariant(from: variants, preferredQuality: "auto")?.label, "1080p60")
+
+        // 5) Error & stale-session protection in KickPlayerViewModel
+        let timeoutErr = KickServiceError.timeout("1/3 Kanal/API")
+        XCTAssertTrue(timeoutErr.localizedDescription.contains("15 sn"))
+
+        let vm = KickPlayerViewModel()
+        let badStream = KickStreamResult(
+            uuid: "invalid",
+            channelSlug: "hype",
+            channelID: 0,
+            chatroomID: 0,
+            title: "Invalid",
+            isLive: false,
+            masterURL: "",
+            proxyURL: URL(string: "http://127.0.0.1:9999/missing/master.m3u8")!,
+            sessionID: "missing",
+            variants: [],
+            chosenLabel: "1080p60",
+            meta: [:]
+        )
+        vm.load(stream: badStream)
+        XCTAssertNotNil(vm.errorMessage, "Missing proxy session must fail immediately instead of hanging")
+        XCTAssertFalse(vm.isBuffering, "Failed stream must not remain in buffering state")
+        vm.stop()
+    }
+
+    // MARK: Helper — Verify Real AVPlayer Playback Through KickLocalProxyServer
+    private func verifyKickRealAVPlayerPlayback(label: String) throws -> (AVPlayer, AVPlayerItem) {
+        let proxy = KickLocalProxyServer.shared
+        XCTAssertTrue(proxy.ensureRunning(), "\(label): KickLocalProxyServer must be running")
+
+        let upstreamMP4 = "http://127.0.0.1:\(upstream.port)/video.mp4"
+        let proxiedURL = URL(string: proxy.proxySegmentURL(for: upstreamMP4, route: "seg.mp4"))!
+
+        let item = AVPlayerItem(url: proxiedURL)
+        let player = AVPlayer(playerItem: item)
+        player.isMuted = true
+
+        let readyExp = expectation(description: "\(label): Kick AVPlayerItem readyToPlay")
+        var fulfilledReady = false
+        let statusObs = item.observe(\.status, options: [.new, .initial]) { obs, _ in
+            if (obs.status == .readyToPlay || obs.status == .failed) && !fulfilledReady {
+                fulfilledReady = true
+                readyExp.fulfill()
+            }
+        }
+        wait(for: [readyExp], timeout: 12)
+        statusObs.invalidate()
+
+        XCTAssertEqual(item.status, .readyToPlay, "\(label): item failed with \(item.error?.localizedDescription ?? "unknown")")
+        XCTAssertNil(item.error, "\(label): item.error should be nil")
+
+        player.play()
+
+        let advanceExp = expectation(description: "\(label): currentTime > 0.2s")
+        var advanced = false
+        let timeObs = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.05, preferredTimescale: 600), queue: .main) { time in
+            if CMTimeGetSeconds(time) > 0.2 && !advanced {
+                advanced = true
+                advanceExp.fulfill()
+            }
+        }
+        wait(for: [advanceExp], timeout: 10)
+        player.removeTimeObserver(timeObs)
+
+        XCTAssertGreaterThan(CMTimeGetSeconds(player.currentTime()), 0.2, "\(label): playback time did not advance > 0.2s")
+        XCTAssertNil(player.error, "\(label): player.error should be nil")
+        XCTAssertNil(item.error, "\(label): item.error should be nil")
+        return (player, item)
+    }
+
+    // MARK: Test 9 — KickIzle Proxy HLS Rewrite + Real AVPlayer Playback
+    func test9_KickIzleRealAVPlayerPlaybackThroughProxy() throws {
+        let proxy = KickLocalProxyServer.shared
+        XCTAssertTrue(proxy.ensureRunning())
+
+        // Verify HLS master -> variant -> segment rewrite + 206 Range + octet-stream -> video/mp2t
+        let variantPlaylist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:2.0,\n/kick_seg0.ts\n#EXT-X-ENDLIST\n"
+        upstream.setRoute("/variant.m3u8", contentType: "application/vnd.apple.mpegurl", data: Data(variantPlaylist.utf8))
+        let variant = KickVariant(
+            label: "1080p60",
+            resolution: "1920x1080",
+            height: 1080,
+            bandwidth: 6_000_000,
+            url: "http://127.0.0.1:\(upstream.port)/variant.m3u8"
+        )
+        let sid = proxy.registerSession(variants: [variant], chosen: variant)
+        let masterURL = try XCTUnwrap(proxy.masterURL(for: sid))
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 6
+        let session = URLSession(configuration: cfg)
+
+        let mExp = expectation(description: "Kick master.m3u8 200")
+        var masterBody = ""
+        session.dataTask(with: masterURL) { data, resp, err in
+            XCTAssertNil(err)
+            XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
+            masterBody = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            mExp.fulfill()
+        }.resume()
+        wait(for: [mExp], timeout: 6)
+        XCTAssertTrue(masterBody.contains("/\(sid)/variant.m3u8"))
+
+        let vURL = URL(string: "http://127.0.0.1:\(proxy.port)/\(sid)/variant.m3u8")!
+        let vExp = expectation(description: "Kick variant.m3u8 200")
+        var segLine = ""
+        session.dataTask(with: vURL) { data, resp, err in
+            XCTAssertNil(err)
+            XCTAssertEqual((resp as? HTTPURLResponse)?.statusCode, 200)
+            let txt = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            segLine = txt.components(separatedBy: .newlines).first(where: { $0.hasPrefix("http://127.0.0.1:") }) ?? ""
+            vExp.fulfill()
+        }.resume()
+        wait(for: [vExp], timeout: 6)
+        XCTAssertTrue(segLine.contains("/seg?u="))
+
+        var segReq = URLRequest(url: try XCTUnwrap(URL(string: segLine)))
+        segReq.setValue("bytes=0-511", forHTTPHeaderField: "Range")
+        let sExp = expectation(description: "Kick seg 206 + video/mp2t")
+        session.dataTask(with: segReq) { data, resp, err in
+            XCTAssertNil(err)
+            let http = resp as? HTTPURLResponse
+            XCTAssertEqual(http?.statusCode, 206)
+            XCTAssertEqual(http?.value(forHTTPHeaderField: "Content-Type")?.lowercased(), "video/mp2t")
+            XCTAssertEqual(data?.count, 512)
+            sExp.fulfill()
+        }.resume()
+        wait(for: [sExp], timeout: 6)
+
+        // Real AVPlayer playback through KickLocalProxyServer
+        let (player, _) = try verifyKickRealAVPlayerPlayback(label: "Test9-KickAVPlayer")
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+    }
+
+    // MARK: Test 10 — KickIzle 10x Portrait <-> Landscape Stress Without Playback Reset
+    func test10_KickIzleOrientationStressDuringPlayback() throws {
+        let (player, item) = try verifyKickRealAVPlayerPlayback(label: "Test10-KickRotate")
+        let initialPort = KickLocalProxyServer.shared.port
+        let initialPlayerID = ObjectIdentifier(player)
+
+        for step in 1...10 {
+            if step % 2 == 1 {
+                OrientationManager.shared.lockLandscapeRight()
+            } else {
+                OrientationManager.shared.lockPortrait()
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            XCTAssertTrue(KickLocalProxyServer.shared.isRunning, "Step \(step): KickLocalProxyServer must remain running")
+            XCTAssertEqual(KickLocalProxyServer.shared.port, initialPort, "Step \(step): KickLocalProxyServer port must remain stable")
+            XCTAssertEqual(ObjectIdentifier(player), initialPlayerID, "Step \(step): AVPlayer identity must not reset")
+            XCTAssertTrue(player.currentItem === item, "Step \(step): AVPlayerItem must remain attached")
+            XCTAssertNil(player.error, "Step \(step): player.error must remain nil")
+            XCTAssertNil(item.error, "Step \(step): item.error must remain nil")
+        }
+
+        OrientationManager.shared.lockPortrait()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+    }
+
+    // MARK: Test 11 — KickIzle Exit Cleanup, Re-Entry Playback & FilmIzle <-> KickIzle Isolation
+    func test11_KickIzleExitCleanupReentryAndFilmIzleIsolation() throws {
+        // Verify AppRegistry registers both modules with proper asset icons
+        let ids = AppRegistry.modules.map(\.id)
+        XCTAssertTrue(ids.contains("filmizle"))
+        XCTAssertTrue(ids.contains("kickizle"))
+        XCTAssertEqual(AppRegistry.modules.first(where: { $0.id == "kickizle" })?.assetImage, "KickIzleIcon")
+        XCTAssertEqual(AppRegistry.modules.first(where: { $0.id == "filmizle" })?.assetImage, "FilmIzleIcon")
+
+        // Launch KickIzle and verify proxy + cloud sync + tmp file creation
+        SuperAppResourceCleaner.cancelPendingCleanup()
+        KickIzleModule.bootstrapIfNeeded()
+        XCTAssertTrue(KickLocalProxyServer.shared.isRunning)
+        XCTAssertTrue(KickCloudSyncService.shared.isRunning)
+
+        let kickTmp = KickLocalProxyServer.shared.rootDir.appendingPathComponent("kick_stale.txt")
+        try Data("kick-stale".utf8).write(to: kickTmp)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: kickTmp.path))
+
+        let chatMgr = KickLiveChatManager()
+        chatMgr.connect(channelID: 0, chatroomID: 0)
+
+        // Exit KickIzle: proxy, cloud sync, chat, and tmp must all clean up
+        KickIzleModule.shutdown()
+        SuperAppResourceCleaner.purgeTemporaryFilesAndCaches()
+
+        let cleanupWait = expectation(description: "KickIzle cleanup")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { cleanupWait.fulfill() }
+        wait(for: [cleanupWait], timeout: 3)
+
+        XCTAssertFalse(KickLocalProxyServer.shared.isRunning, "Kick proxy must stop on exit")
+        XCTAssertEqual(KickLocalProxyServer.shared.port, 0, "Kick proxy port must reset to 0 on exit")
+        XCTAssertFalse(KickCloudSyncService.shared.isRunning, "KickCloudSyncService must stop on exit")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: kickTmp.path), "Kick tmp files must be deleted on exit")
+        XCTAssertFalse(chatMgr.isConnected, "KickLiveChatManager must disconnect on exit")
+
+        // Re-enter KickIzle and play cleanly
+        SuperAppResourceCleaner.cancelPendingCleanup()
+        KickIzleModule.bootstrapIfNeeded()
+        let (kickPlayer, _) = try verifyKickRealAVPlayerPlayback(label: "Test11-KickReentry")
+        kickPlayer.pause()
+        kickPlayer.replaceCurrentItem(with: nil)
+
+        // FilmIzle <-> KickIzle isolation: distinct ports, independent shutdowns
+        FilmIzleModule.bootstrapIfNeeded()
+        XCTAssertTrue(LocalProxyServer.shared.isRunning)
+        XCTAssertTrue(KickLocalProxyServer.shared.isRunning)
+        XCTAssertNotEqual(
+            LocalProxyServer.shared.port,
+            KickLocalProxyServer.shared.port,
+            "FilmIzle and KickIzle proxies must never collide on the same port"
+        )
+
+        KickIzleModule.shutdown()
+        XCTAssertFalse(KickLocalProxyServer.shared.isRunning)
+        XCTAssertTrue(LocalProxyServer.shared.isRunning, "Shutting down KickIzle must not disturb FilmIzle proxy")
+
+        let (filmPlayer, _) = try verifyRealAVPlayerPlayback(label: "Test11-FilmAfterKickExit")
+        filmPlayer.pause()
+        filmPlayer.replaceCurrentItem(with: nil)
+
+        FilmIzleModule.shutdown()
+        XCTAssertFalse(LocalProxyServer.shared.isRunning)
     }
 }
