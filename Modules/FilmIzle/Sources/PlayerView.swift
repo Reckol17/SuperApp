@@ -30,6 +30,7 @@ final class PlayerViewModel: ObservableObject {
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
     @Published var isBuffering = true
+    @Published var loadingStageText = "1/3 Kaynak doğrulanıyor"
     @Published var errorMessage: String?
     @Published var audioOptions: [AVMediaSelectionOption] = []
     @Published var selectedAudioIndex: Int = 0
@@ -43,6 +44,7 @@ final class PlayerViewModel: ObservableObject {
     private var timeControlObs: NSKeyValueObservation?
     private var stallObs: NSObjectProtocol?
     private var failedToEndObs: NSObjectProtocol?
+    private var errorLogObs: NSObjectProtocol?
     private var loadTimeoutWorkItem: DispatchWorkItem?
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var currentStream: MovieStreamResult?
@@ -57,11 +59,35 @@ final class PlayerViewModel: ObservableObject {
         removeLifecycleObservers()
     }
 
+    private func technicalErrorDetail(item: AVPlayerItem?, fallback: String) -> String {
+        var parts: [String] = []
+        if let err = item?.error as NSError? {
+            parts.append("\(err.localizedDescription) (kod \(err.code))")
+        } else if let pErr = player.error as NSError? {
+            parts.append("\(pErr.localizedDescription) (kod \(pErr.code))")
+        }
+        if let ev = item?.errorLog()?.events.last {
+            let status = ev.errorStatusCode
+            let comment = ev.errorComment?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if status != 0 {
+                parts.append(comment.isEmpty ? "HTTP/Akış \(status)" : "HTTP/Akış \(status): \(comment)")
+            } else if !comment.isEmpty {
+                parts.append(comment)
+            }
+        }
+        return parts.isEmpty ? fallback : parts.joined(separator: " • ")
+    }
+
     func load(stream: MovieStreamResult, meta: [String: Any]?, hasNext: Bool) {
         stop(deactivateAudioSession: false)
+        loadingStageText = "1/3 Kaynak doğrulanıyor"
+        errorMessage = nil
+        isBuffering = true
+
+        loadingStageText = "2/3 Proxy hazırlanıyor"
         guard LocalProxyServer.shared.ensureRunning() else {
             isBuffering = false
-            errorMessage = "Yerel akış sunucusu başlatılamadı."
+            errorMessage = "2/3 Proxy başlatılamadı (port alınamadı)."
             return
         }
 
@@ -72,7 +98,7 @@ final class PlayerViewModel: ObservableObject {
                 .appendingPathComponent("master.m3u8")
             if stream.masterURL.port != expectedPort || !FileManager.default.fileExists(atPath: manifestPath.path) {
                 isBuffering = false
-                errorMessage = "Akış oturumu yenilenmeli. Tekrar dene."
+                errorMessage = "2/3 Proxy oturumu yenilenmeli (port/manifest uyumsuz). Tekrar dene."
                 return
             }
         }
@@ -91,6 +117,7 @@ final class PlayerViewModel: ObservableObject {
         lastSavedTick = pendingResume
         errorMessage = nil
         isBuffering = true
+        loadingStageText = "3/3 Oynatıcı bağlanıyor"
         showNextEpisodeButton = false
 
         installLifecycleObservers()
@@ -109,9 +136,7 @@ final class PlayerViewModel: ObservableObject {
                 guard let self = self else { return }
                 switch obs.status {
                 case .readyToPlay:
-                    self.loadTimeoutWorkItem?.cancel()
-                    self.loadTimeoutWorkItem = nil
-                    self.isBuffering = false
+                    self.loadingStageText = "3/3 Oynatıcı hazır"
                     self.populateTracks(asset: asset, item: obs)
                     let dur = CMTimeGetSeconds(obs.duration)
                     if dur.isFinite && dur > 0 { self.duration = dur }
@@ -134,14 +159,16 @@ final class PlayerViewModel: ObservableObject {
                         }
                     } else {
                         self.isApplyingResume = false
+                        if self.player.timeControlStatus == .playing {
+                            self.cancelLoadTimeout()
+                            self.isBuffering = false
+                        }
                     }
                 case .failed:
-                    self.loadTimeoutWorkItem?.cancel()
-                    self.loadTimeoutWorkItem = nil
+                    self.cancelLoadTimeout()
                     self.isBuffering = false
                     self.isApplyingResume = false
-                    let logComment = obs.errorLog()?.events.last?.errorComment
-                    self.errorMessage = obs.error?.localizedDescription ?? logComment ?? "Oynatma başlatılamadı."
+                    self.errorMessage = self.technicalErrorDetail(item: obs, fallback: "3/3 Oynatıcı akışı başlatamadı.")
                 default:
                     break
                 }
@@ -154,15 +181,19 @@ final class PlayerViewModel: ObservableObject {
                 let playingNow = (p.timeControlStatus == .playing)
                 self.isPlaying = playingNow
                 if playingNow {
-                    self.loadTimeoutWorkItem?.cancel()
-                    self.loadTimeoutWorkItem = nil
+                    self.cancelLoadTimeout()
                     self.isBuffering = false
                 } else if p.timeControlStatus == .waitingToPlayAtSpecifiedRate && self.errorMessage == nil {
                     self.isBuffering = true
+                    self.loadingStageText = "3/3 Oynatıcı tamponluyor"
+                    if let curItem = p.currentItem {
+                        self.scheduleLoadTimeout(for: curItem)
+                    }
                 }
                 if let pErr = p.error {
+                    self.cancelLoadTimeout()
                     self.isBuffering = false
-                    self.errorMessage = pErr.localizedDescription
+                    self.errorMessage = self.technicalErrorDetail(item: p.currentItem, fallback: pErr.localizedDescription)
                 }
                 if change.oldValue == .playing && p.timeControlStatus == .paused {
                     self.saveProgressNow(forceSync: true)
@@ -172,18 +203,31 @@ final class PlayerViewModel: ObservableObject {
 
         failedToEndObs = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
             guard let self = self else { return }
-            self.loadTimeoutWorkItem?.cancel()
-            self.loadTimeoutWorkItem = nil
+            self.cancelLoadTimeout()
             self.isBuffering = false
             let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
-            self.errorMessage = err?.localizedDescription ?? "Video akışı kesildi."
+            self.errorMessage = self.technicalErrorDetail(item: item, fallback: err?.localizedDescription ?? "Video akışı kesildi.")
+        }
+
+        errorLogObs = NotificationCenter.default.addObserver(forName: .AVPlayerItemNewErrorLogEntry, object: item, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            if item.status == .failed && self.errorMessage == nil {
+                self.cancelLoadTimeout()
+                self.isBuffering = false
+                self.errorMessage = self.technicalErrorDetail(item: item, fallback: "Akış segmenti okunamadı.")
+            }
         }
 
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] time in
             guard let self = self, !self.isSeeking, !self.isApplyingResume, let item = self.player.currentItem else { return }
             let cur = CMTimeGetSeconds(time)
             let dur = CMTimeGetSeconds(item.duration)
-            self.isPlaying = self.player.rate > 0
+            let playingNow = self.player.rate > 0 && self.player.timeControlStatus == .playing
+            self.isPlaying = playingNow
+            if playingNow && self.isBuffering {
+                self.cancelLoadTimeout()
+                self.isBuffering = false
+            }
             if cur.isFinite { self.currentTime = max(0, cur) }
             let durInt = (dur.isFinite && dur > 0) ? Int(dur) : 0
             if dur.isFinite && dur > 0 {
@@ -320,20 +364,27 @@ final class PlayerViewModel: ObservableObject {
         seek(to: currentTime + delta)
     }
 
-    private func scheduleLoadTimeout(for item: AVPlayerItem) {
+    private func cancelLoadTimeout() {
         loadTimeoutWorkItem?.cancel()
+        loadTimeoutWorkItem = nil
+    }
+
+    private func scheduleLoadTimeout(for item: AVPlayerItem) {
+        cancelLoadTimeout()
         let work = DispatchWorkItem { [weak self, weak item] in
             guard let self = self, let item = item, self.player.currentItem === item else { return }
-            if item.status != .readyToPlay && self.errorMessage == nil {
+            let notPlayingYet = (item.status != .readyToPlay) || (self.player.timeControlStatus != .playing)
+            if notPlayingYet && self.errorMessage == nil {
                 self.isBuffering = false
                 self.isApplyingResume = false
-                let logComment = item.errorLog()?.events.last?.errorComment
-                let reason = item.error?.localizedDescription ?? self.player.error?.localizedDescription ?? logComment
-                self.errorMessage = reason ?? "Video akışı zaman aşımına uğradı. Bağlantı veya kaynak yanıt vermiyor."
+                self.errorMessage = self.technicalErrorDetail(
+                    item: item,
+                    fallback: "15 sn zaman aşımı (\(self.loadingStageText)). Kaynak veya akış yanıt vermedi."
+                )
             }
         }
         loadTimeoutWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: work)
     }
 
     func retryCurrentStream() -> Bool {
@@ -354,14 +405,14 @@ final class PlayerViewModel: ObservableObject {
     func stop(deactivateAudioSession: Bool = true) {
         saveProgressNow(forceSync: true)
         removeLifecycleObservers()
-        loadTimeoutWorkItem?.cancel()
-        loadTimeoutWorkItem = nil
+        cancelLoadTimeout()
         UIApplication.shared.isIdleTimerDisabled = false
         statusObs?.invalidate(); statusObs = nil
         timeControlObs?.invalidate(); timeControlObs = nil
         if let obs = timeObserver { player.removeTimeObserver(obs); timeObserver = nil }
         if let s = stallObs { NotificationCenter.default.removeObserver(s); stallObs = nil }
         if let f = failedToEndObs { NotificationCenter.default.removeObserver(f); failedToEndObs = nil }
+        if let e = errorLogObs { NotificationCenter.default.removeObserver(e); errorLogObs = nil }
         player.pause()
         player.replaceCurrentItem(with: nil)
         if deactivateAudioSession {
@@ -386,7 +437,7 @@ struct CinemaPlayerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var showControls = true
     @State private var hideTask: DispatchWorkItem?
-    @State private var loadedWatchKey: String?
+    @State private var loadedSessionID: String?
 
     var body: some View {
         ZStack {
@@ -396,17 +447,28 @@ struct CinemaPlayerView: View {
                 .onTapGesture { toggleControls() }
 
             if vm.isBuffering && vm.errorMessage == nil {
-                ProgressView("Yükleniyor...")
-                    .tint(.white)
-                    .foregroundColor(.white)
-                    .padding(14)
-                    .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
+                VStack(spacing: 6) {
+                    ProgressView("Yükleniyor...")
+                        .tint(.white)
+                        .foregroundColor(.white)
+                    Text(vm.loadingStageText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.white.opacity(0.75))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 12))
             }
 
             if let err = vm.errorMessage {
                 VStack(spacing: 14) {
                     Image(systemName: "exclamationmark.triangle.fill").font(.largeTitle).foregroundColor(.red)
-                    Text(err).foregroundColor(.white).multilineTextAlignment(.center).padding(.horizontal)
+                    Text(err)
+                        .font(.footnote)
+                        .foregroundColor(.white)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
                     HStack(spacing: 12) {
                         Button("Tekrar Dene") {
                             if !vm.retryCurrentStream() {
@@ -429,7 +491,7 @@ struct CinemaPlayerView: View {
                     }
                 }
                 .padding(20)
-                .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 14))
+                .background(.black.opacity(0.84), in: RoundedRectangle(cornerRadius: 14))
                 .padding()
             }
 
@@ -587,8 +649,8 @@ struct CinemaPlayerView: View {
         .statusBarHidden(true)
         .onAppear {
             OrientationManager.shared.allowLandscape()
-            if loadedWatchKey != stream.watchKey {
-                loadedWatchKey = stream.watchKey
+            if loadedSessionID != stream.sessionID {
+                loadedSessionID = stream.sessionID
                 vm.load(stream: stream, meta: meta, hasNext: hasNextEpisode)
             }
             scheduleAutoHide()

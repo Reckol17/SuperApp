@@ -181,41 +181,58 @@ private struct ModuleContainerView: View {
     let app: MiniAppDescriptor
     let onExit: () -> Void
 
+    var body: some View {
+        ModuleRootHost(app: app, onExit: onExit)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .trailing) {
+                FloatingExitButtonOverlay(onExit: onExit)
+            }
+    }
+}
+
+private struct ModuleRootHost: View {
+    let app: MiniAppDescriptor
+    let onExit: () -> Void
+
+    var body: some View {
+        app.makeRootView(onExit: onExit)
+    }
+}
+
+private struct FloatingExitButtonOverlay: View {
+    let onExit: () -> Void
+
     @State private var verticalOffset: CGFloat = 0
     @GestureState private var dragDelta: CGFloat = 0
 
     var body: some View {
         GeometryReader { geo in
-            ZStack(alignment: .trailing) {
-                app.makeRootView(onExit: onExit)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                Button(action: onExit) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "square.grid.2x2.fill")
-                            .font(.system(size: 13, weight: .bold))
-                    }
-                    .foregroundStyle(.white.opacity(0.92))
-                    .frame(width: 34, height: 34)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.8))
-                    .shadow(color: .black.opacity(0.35), radius: 6, x: 0, y: 3)
+            Button(action: onExit) {
+                HStack(spacing: 4) {
+                    Image(systemName: "square.grid.2x2.fill")
+                        .font(.system(size: 13, weight: .bold))
                 }
-                .opacity(0.68)
-                .padding(.trailing, 8)
-                .offset(y: clampedOffset(in: geo.size.height))
-                .gesture(
-                    DragGesture(minimumDistance: 6)
-                        .updating($dragDelta) { value, state, _ in
-                            state = value.translation.height
-                        }
-                        .onEnded { value in
-                            let maxY = max(60, (geo.size.height / 2) - 80)
-                            verticalOffset = min(max(verticalOffset + value.translation.height, -maxY), maxY)
-                        }
-                )
-                .accessibilityLabel("SuperApp Ana Menüye Dön")
+                .foregroundStyle(.white.opacity(0.92))
+                .frame(width: 34, height: 34)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().stroke(.white.opacity(0.25), lineWidth: 0.8))
+                .shadow(color: .black.opacity(0.35), radius: 6, x: 0, y: 3)
             }
+            .opacity(0.68)
+            .padding(.trailing, 8)
+            .offset(y: clampedOffset(in: geo.size.height))
+            .gesture(
+                DragGesture(minimumDistance: 6)
+                    .updating($dragDelta) { value, state, _ in
+                        state = value.translation.height
+                    }
+                    .onEnded { value in
+                        let maxY = max(60, (geo.size.height / 2) - 80)
+                        verticalOffset = min(max(verticalOffset + value.translation.height, -maxY), maxY)
+                    }
+            )
+            .accessibilityLabel("SuperApp Ana Menüye Dön")
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
         }
     }
 

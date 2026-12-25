@@ -8,6 +8,7 @@ import AVFoundation
 
 enum SuperAppResourceCleaner {
     private static let lock = NSLock()
+    private static let cleanupQueue = DispatchQueue(label: "com.reckol17.superapp.cleanup", qos: .utility)
     private static var cleanupGeneration: Int = 0
 
     static func configureZeroDiskCache() {
@@ -24,6 +25,13 @@ enum SuperAppResourceCleaner {
         lock.unlock()
     }
 
+    private static func isGenerationCurrent(_ expectedGen: Int) -> Bool {
+        lock.lock()
+        let ok = (cleanupGeneration == expectedGen)
+        lock.unlock()
+        return ok
+    }
+
     static func purgeTemporaryFilesAndCaches() {
         lock.lock()
         cleanupGeneration &+= 1
@@ -36,33 +44,28 @@ enum SuperAppResourceCleaner {
         }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
 
-        DispatchQueue.global(qos: .utility).async {
-            lock.lock()
-            let stillCurrent = (cleanupGeneration == expectedGen)
-            lock.unlock()
-            guard stillCurrent else { return }
+        cleanupQueue.async {
+            guard isGenerationCurrent(expectedGen) else { return }
 
             let fm = FileManager.default
-            clearDirectoryContents(fm.temporaryDirectory, using: fm)
+            clearDirectoryContents(fm.temporaryDirectory, using: fm, expectedGen: expectedGen)
             if let cachesDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
-                clearDirectoryContents(cachesDir, using: fm)
+                clearDirectoryContents(cachesDir, using: fm, expectedGen: expectedGen)
             }
         }
 
         DispatchQueue.main.async {
-            lock.lock()
-            let stillCurrent = (cleanupGeneration == expectedGen)
-            lock.unlock()
-            guard stillCurrent else { return }
+            guard isGenerationCurrent(expectedGen) else { return }
 
             let dataTypes = WKWebsiteDataStore.allWebsiteDataTypes()
             WKWebsiteDataStore.default().removeData(ofTypes: dataTypes, modifiedSince: .distantPast) {}
         }
     }
 
-    private static func clearDirectoryContents(_ dir: URL, using fm: FileManager) {
+    private static func clearDirectoryContents(_ dir: URL, using fm: FileManager, expectedGen: Int) {
         guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
         for item in items {
+            guard isGenerationCurrent(expectedGen) else { return }
             try? fm.removeItem(at: item)
         }
     }

@@ -105,9 +105,16 @@ struct RootTabView: View {
 
             if coordinator.isLoadingStream {
                 Color.black.opacity(0.55).ignoresSafeArea()
-                ProgressView("Akış hazırlanıyor...")
-                    .padding(20)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                VStack(spacing: 8) {
+                    ProgressView("Yükleniyor...")
+                        .tint(.white)
+                        .foregroundColor(.white)
+                    Text("1/3 Kaynak • Akış hazırlanıyor")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(.white.opacity(0.75))
+                }
+                .padding(20)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
             }
         }
         .fullScreenCover(item: $coordinator.activePlayback) { pb in

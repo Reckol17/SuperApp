@@ -58,3 +58,28 @@ targets:
         ENABLE_BITCODE: "NO"
         GENERATE_INFOPLIST_FILE: "NO"
         INFOPLIST_FILE: Info.plist
+      configs:
+        debug:
+          ENABLE_TESTABILITY: "YES"
+    scheme:
+      testTargets:
+        - SuperAppTests
+
+  SuperAppTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Tests
+    dependencies:
+      - target: SuperApp
+    settings:
+      base:
+        PRODUCT_NAME: SuperAppTests
+        PRODUCT_BUNDLE_IDENTIFIER: com.reckol17.superapp.tests
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: "YES"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        CODE_SIGN_IDENTITY: ""

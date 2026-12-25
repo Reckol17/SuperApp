@@ -8,6 +8,7 @@ final class LocalProxyServer {
     private let stateLock = NSLock()
     private(set) var port: UInt16 = 0
     private var listenFD: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
     private var running = false
     private let acceptQueue = DispatchQueue(label: "com.filmizle.ios.proxy.accept", qos: .userInitiated)
     private let workerQueue = DispatchQueue(label: "com.filmizle.ios.proxy.worker", qos: .userInitiated, attributes: .concurrent)
@@ -17,13 +18,16 @@ final class LocalProxyServer {
     private var upstreamCookieHeader = ""
     private var upstreamReferer = ""
 
+    /// Only enabled in automated tests to proxy a local test upstream server.
+    var allowLoopbackUpstream = false
+
     private init() {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("FilmIzleIOS", isDirectory: true)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
         self.rootDir = base
 
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.httpMaximumConnectionsPerHost = 12
+        cfg.httpMaximumConnectionsPerHost = 16
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 30
         cfg.waitsForConnectivity = true
@@ -48,7 +52,7 @@ final class LocalProxyServer {
 
     var isRunning: Bool {
         stateLock.lock()
-        let ok = running && port > 0 && listenFD >= 0
+        let ok = running && port > 0 && listenFD >= 0 && acceptSource != nil
         stateLock.unlock()
         return ok
     }
@@ -63,7 +67,7 @@ final class LocalProxyServer {
     @discardableResult
     func start() -> Bool {
         stateLock.lock()
-        if running && port > 0 && listenFD >= 0 {
+        if running && port > 0 && listenFD >= 0 && acceptSource != nil {
             stateLock.unlock()
             try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
             return true
@@ -72,11 +76,17 @@ final class LocalProxyServer {
 
         try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
         signal(SIGPIPE, SIG_IGN)
+
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
 
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -89,7 +99,10 @@ final class LocalProxyServer {
                 Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard bindResult == 0 else { Darwin.close(fd); return false }
+        guard bindResult == 0 else {
+            Darwin.close(fd)
+            return false
+        }
 
         var actualAddr = sockaddr_in()
         var actualLen = socklen_t(MemoryLayout<sockaddr_in>.size)
@@ -98,26 +111,53 @@ final class LocalProxyServer {
                 Darwin.getsockname(fd, sa, &actualLen)
             }
         }
-        guard nameResult == 0, Darwin.listen(fd, 64) == 0 else { Darwin.close(fd); return false }
+        let boundPort = UInt16(bigEndian: actualAddr.sin_port)
+        guard nameResult == 0, boundPort > 0, Darwin.listen(fd, 128) == 0 else {
+            Darwin.close(fd)
+            return false
+        }
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        source.setEventHandler { [weak self] in
+            self?.acceptPendingConnections(on: fd)
+        }
+        source.setCancelHandler {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
 
         stateLock.lock()
+        if running && port > 0 && listenFD >= 0 && acceptSource != nil {
+            stateLock.unlock()
+            source.cancel()
+            return true
+        }
         self.listenFD = fd
-        self.port = UInt16(bigEndian: actualAddr.sin_port)
+        self.port = boundPort
+        self.acceptSource = source
         self.running = true
         stateLock.unlock()
 
-        acceptQueue.async { [weak self] in self?.acceptLoop() }
+        source.resume()
         return true
     }
 
     func stop() {
         stateLock.lock()
+        let src = acceptSource
+        let fd = listenFD
         running = false
         port = 0
-        let fd = listenFD
         listenFD = -1
+        acceptSource = nil
         stateLock.unlock()
-        if fd >= 0 { Darwin.close(fd) }
+
+        if let src = src {
+            src.cancel()
+        } else if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
     }
 
     func shutdownAndCleanup() {
@@ -146,21 +186,36 @@ final class LocalProxyServer {
         "http://127.0.0.1:\(port)/\(route)?u=\(base64URLEncode(remoteURL))"
     }
 
-    private func acceptLoop() {
-        while running && listenFD >= 0 {
+    private func acceptPendingConnections(on fd: Int32) {
+        while true {
+            stateLock.lock()
+            let active = running && listenFD == fd
+            stateLock.unlock()
+            guard active else { break }
+
             var clientAddr = sockaddr_in()
             var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
             let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr -> Int32 in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.accept(listenFD, sa, &clientLen)
+                    Darwin.accept(fd, sa, &clientLen)
                 }
             }
             if clientFD < 0 {
-                if !running { break }
-                continue
+                if errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR {
+                    break
+                }
+                break
             }
             var one: Int32 = 1
             setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var tv = timeval(tv_sec: 15, tv_usec: 0)
+            setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            // Ensure client socket is blocking for simple read/write on workerQueue
+            let cFlags = fcntl(clientFD, F_GETFL, 0)
+            if cFlags >= 0 && (cFlags & O_NONBLOCK) != 0 {
+                _ = fcntl(clientFD, F_SETFL, cFlags & ~O_NONBLOCK)
+            }
             workerQueue.async { [weak self] in self?.handleClient(fd: clientFD) }
         }
     }
@@ -171,10 +226,15 @@ final class LocalProxyServer {
         let terminator = Data([13, 10, 13, 10])
         while buffer.count < 32768 {
             let n = Darwin.read(fd, &chunk, chunk.count)
-            if n <= 0 { break }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
             buffer.append(chunk, count: n)
             if buffer.range(of: terminator) != nil { break }
         }
+        guard !buffer.isEmpty else { return nil }
         return String(data: buffer, encoding: .utf8)
     }
 
@@ -184,7 +244,11 @@ final class LocalProxyServer {
             var totalSent = 0
             while totalSent < data.count {
                 let sent = Darwin.write(fd, base.advanced(by: totalSent), data.count - totalSent)
-                if sent <= 0 { return false }
+                if sent < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if sent == 0 { return false }
                 totalSent += sent
             }
             return true
@@ -250,7 +314,9 @@ final class LocalProxyServer {
 
         let ext = fileURL.pathExtension.lowercased()
         let contentType = ext == "m3u8" ? "application/vnd.apple.mpegurl"
-            : (ext == "vtt" ? "text/vtt; charset=utf-8" : "application/octet-stream")
+            : (ext == "vtt" ? "text/vtt; charset=utf-8"
+               : (ext == "mp4" || ext == "m4s" ? "video/mp4"
+                  : (ext == "ts" ? "video/mp2t" : "application/octet-stream")))
         var headers = [
             "Content-Type": contentType,
             "Accept-Ranges": "bytes",
@@ -285,9 +351,17 @@ final class LocalProxyServer {
               let remoteStr = base64URLDecode(enc),
               let remoteURL = URL(string: remoteStr),
               let scheme = remoteURL.scheme?.lowercased(), (scheme == "https" || scheme == "http"),
-              let host = remoteURL.host?.lowercased(), host != "127.0.0.1" && host != "localhost" else {
+              let host = remoteURL.host?.lowercased() else {
             sendResponse(fd: fd, status: 400, reason: "Bad Request", headers: [:], body: Data(), isHead: isHead)
             return
+        }
+
+        let isLoopback = (host == "127.0.0.1" || host == "localhost" || host == "::1")
+        if isLoopback {
+            guard allowLoopbackUpstream, remoteURL.port != Int(self.port) else {
+                sendResponse(fd: fd, status: 400, reason: "Bad Request", headers: [:], body: Data(), isHead: isHead)
+                return
+            }
         }
 
         var req = URLRequest(url: remoteURL)
@@ -297,7 +371,12 @@ final class LocalProxyServer {
         if host.contains("hdfilmkedisi") && !cookieHdr.isEmpty {
             req.setValue(cookieHdr, forHTTPHeaderField: "Cookie")
         }
-        if !ref.isEmpty { req.setValue(ref, forHTTPHeaderField: "Referer") }
+        if !ref.isEmpty {
+            req.setValue(ref, forHTTPHeaderField: "Referer")
+            if let refURL = URL(string: ref), let rScheme = refURL.scheme, let rHost = refURL.host {
+                req.setValue("\(rScheme)://\(rHost)", forHTTPHeaderField: "Origin")
+            }
+        }
         if let rng = rangeHeader { req.setValue(rng, forHTTPHeaderField: "Range") }
 
         var fetchedData: Data?

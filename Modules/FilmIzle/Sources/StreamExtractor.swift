@@ -538,7 +538,7 @@ final class StreamExtractor {
         return try buildHLSBundle(
             validMaster: validMaster, masterBaseURL: hfkBaseURL, embedReferer: embedURL.absoluteString,
             slug: slug, title: title, sourceLabel: "HDFilmKedisi",
-            initialTracks: textTracks, pageURLString: cleanURLString, proxy: proxy, forceProxy: false
+            initialTracks: textTracks, pageURLString: cleanURLString, proxy: proxy, forceProxy: true
         )
     }
 
