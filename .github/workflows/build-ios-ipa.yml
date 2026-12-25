@@ -1,8 +1,6 @@
 name: Build SuperApp Unsigned IPA
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
     inputs:
       runner:
