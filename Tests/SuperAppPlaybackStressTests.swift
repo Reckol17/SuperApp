@@ -475,4 +475,48 @@ final class SuperAppPlaybackStressTests: XCTestCase {
         player.pause()
         player.replaceCurrentItem(with: nil)
     }
+
+    // MARK: Test 6 — DoH-Preferred Host Cache & Stale-While-Revalidate 6h TTL Non-Blocking
+    func test6_DoHPreferredHostCacheAndStaleTTLNonBlocking() throws {
+        DoHHTTPClient.shared.clearCache()
+        DiziDomainFinder.clearCache()
+        defer {
+            DiziDomainFinder.clearCache()
+            DoHHTTPClient.shared.clearCache()
+        }
+
+        // Preconfigured DoH-first domains must bypass direct DNS/TLS immediately
+        XCTAssertTrue(DoHHTTPClient.shared.shouldUseDoHFirst(for: "dizi91.life"))
+        XCTAssertTrue(DoHHTTPClient.shared.isDoHPreferred("dizi91.life"))
+        XCTAssertTrue(DoHHTTPClient.shared.shouldUseDoHFirst(for: "dizipal2169.com"))
+        XCTAssertTrue(DoHHTTPClient.shared.shouldUseDoHFirst(for: "dizipalorjinal35.com"))
+        XCTAssertFalse(DoHHTTPClient.shared.shouldUseDoHFirst(for: "127.0.0.1"))
+
+        // Direct TLS/DNS failure marking must persist in dohPreferredHosts
+        XCTAssertFalse(DoHHTTPClient.shared.isDoHPreferred("blocked.example.com"))
+        DoHHTTPClient.shared.markNeedsDoH("blocked.example.com")
+        XCTAssertTrue(DoHHTTPClient.shared.isDoHPreferred("blocked.example.com"))
+        XCTAssertTrue(DoHHTTPClient.shared.shouldUseDoHFirst(for: "blocked.example.com"))
+
+        // Domain finder TTL must be 6 hours (21600s) and expired cache must return stale URL immediately
+        XCTAssertEqual(DiziDomainFinder.cacheTTL, 21600, accuracy: 0.1)
+        let staleTimestamp = Date().timeIntervalSince1970 - 30000
+        DiziDomainFinder.seedCacheForTesting(url: "https://dizi91.life/", timestamp: staleTimestamp)
+
+        let finder = DiziDomainFinder()
+        let start = CFAbsoluteTimeGetCurrent()
+        let resolved = finder.resolveLatestURL()
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+
+        XCTAssertEqual(resolved, "https://dizi91.life/")
+        XCTAssertLessThan(elapsed, 0.25, "Expired memCache must return stale URL immediately without blocking search")
+    }
+
+    // MARK: Test 7 — Numeric & Named HTML Entity Decoding
+    func test7_HTMLNumericAndNamedEntityDecode() throws {
+        XCTAssertEqual(htmlUnescapeBasic("Çağrı&#039;yla"), "Çağrı'yla")
+        XCTAssertEqual(htmlUnescapeBasic("Bölüm &#x27;Özel&#x27; &amp; &quot;Final&quot;"), "Bölüm 'Özel' & \"Final\"")
+        XCTAssertEqual(htmlUnescapeBasic("Test &#8217;2026&#8217; &ndash; &lt;HD&gt;"), "Test ’2026’ – <HD>")
+        XCTAssertEqual(htmlUnescapeBasic("Düz Başlık"), "Düz Başlık")
+    }
 }

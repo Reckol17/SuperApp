@@ -15,7 +15,7 @@ final class DoHHTTPClient {
 
     private let lock = NSLock()
     private var ipCache: [String: String] = [:]
-    private var failedDirectHosts: Set<String> = []
+    private var dohPreferredHosts: Set<String> = []
     private let nwQueue = DispatchQueue(label: "com.filmizle.ios.doh.nw", qos: .userInitiated, attributes: .concurrent)
 
     private let dohSession: URLSession = {
@@ -31,7 +31,7 @@ final class DoHHTTPClient {
     func clearCache() {
         lock.lock()
         ipCache.removeAll()
-        failedDirectHosts.removeAll()
+        dohPreferredHosts.removeAll()
         lock.unlock()
     }
 
@@ -39,8 +39,24 @@ final class DoHHTTPClient {
         let h = host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !h.isEmpty else { return }
         lock.lock()
-        failedDirectHosts.insert(h)
+        dohPreferredHosts.insert(h)
         lock.unlock()
+    }
+
+    func isDoHPreferred(_ host: String) -> Bool {
+        let h = host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !h.isEmpty else { return false }
+        lock.lock()
+        let known = dohPreferredHosts.contains(h)
+        lock.unlock()
+        return known
+    }
+
+    private func matchesPreconfiguredDoHHost(_ host: String) -> Bool {
+        if (host.hasPrefix("dizi") && host.hasSuffix(".life")) || host.hasPrefix("dizipal") || host.contains(".dizipal") {
+            return true
+        }
+        return false
     }
 
     func shouldUseDoHFirst(for host: String) -> Bool {
@@ -49,9 +65,14 @@ final class DoHHTTPClient {
             return false
         }
         lock.lock()
-        let known = failedDirectHosts.contains(h)
+        let known = dohPreferredHosts.contains(h)
         lock.unlock()
         if known { return true }
+
+        if matchesPreconfiguredDoHHost(h) {
+            markNeedsDoH(h)
+            return true
+        }
 
         // Detect Turkish ISP / OpenDNS block-page DNS poisoning (146.112.61.x)
         var hints = addrinfo()
@@ -360,13 +381,61 @@ func unescapeRSC(_ text: String) -> String {
         .replacingOccurrences(of: "\\\\", with: "\\")
 }
 
+private let htmlEntityRegex = try? NSRegularExpression(pattern: "&([a-zA-Z]+|#\\d+|#x[0-9a-fA-F]+);")
+
 func htmlUnescapeBasic(_ text: String) -> String {
-    text.replacingOccurrences(of: "&amp;", with: "&")
-        .replacingOccurrences(of: "&lt;", with: "<")
-        .replacingOccurrences(of: "&gt;", with: ">")
-        .replacingOccurrences(of: "&quot;", with: "\"")
-        .replacingOccurrences(of: "&#39;", with: "'")
-        .replacingOccurrences(of: "&#x27;", with: "'")
+    guard text.contains("&"), let regex = htmlEntityRegex else { return text }
+    let named: [String: String] = [
+        "amp": "&",
+        "lt": "<",
+        "gt": ">",
+        "quot": "\"",
+        "apos": "'",
+        "nbsp": " ",
+        "ndash": "–",
+        "mdash": "—",
+        "lsquo": "‘",
+        "rsquo": "’",
+        "ldquo": "“",
+        "rdquo": "”",
+        "hellip": "…",
+        "laquo": "«",
+        "raquo": "»"
+    ]
+    let ns = text as NSString
+    let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+    if matches.isEmpty { return text }
+
+    var out = ""
+    var lastIdx = 0
+    for m in matches {
+        let fullRange = m.range(at: 0)
+        let tokenRange = m.range(at: 1)
+        if fullRange.location > lastIdx {
+            out += ns.substring(with: NSRange(location: lastIdx, length: fullRange.location - lastIdx))
+        }
+        let token = ns.substring(with: tokenRange)
+        var replacement: String?
+        if token.hasPrefix("#x") || token.hasPrefix("#X") {
+            let hex = String(token.dropFirst(2))
+            if let code = UInt32(hex, radix: 16), let scalar = UnicodeScalar(code) {
+                replacement = String(scalar)
+            }
+        } else if token.hasPrefix("#") {
+            let dec = String(token.dropFirst(1))
+            if let code = UInt32(dec, radix: 10), let scalar = UnicodeScalar(code) {
+                replacement = String(scalar)
+            }
+        } else {
+            replacement = named[token] ?? named[token.lowercased()]
+        }
+        out += replacement ?? ns.substring(with: fullRange)
+        lastIdx = fullRange.location + fullRange.length
+    }
+    if lastIdx < ns.length {
+        out += ns.substring(from: lastIdx)
+    }
+    return out
 }
 
 func cleanVTT(_ raw: String) -> String {

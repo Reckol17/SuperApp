@@ -50,16 +50,21 @@ private func probeURLWithDoH(
         return ok
     }
     if directFailed {
+        DoHHTTPClient.shared.markNeedsDoH(host)
         return runDoH()
     }
     return directResult
 }
 
+private let kDomainMemCacheTTL: TimeInterval = 21600 // 6 hours
+
 final class DiziDomainFinder {
     private let lastNumKey = "FilmIzle.DiziLastDomainNum"
     private let lastURLKey = "FilmIzle.DiziLastDomainURL"
     private static var memCache: (String, TimeInterval)?
+    private static var isRefreshing = false
     private static let memLock = NSLock()
+    static let cacheTTL: TimeInterval = kDomainMemCacheTTL
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -72,6 +77,14 @@ final class DiziDomainFinder {
     static func clearCache() {
         memLock.lock()
         memCache = nil
+        isRefreshing = false
+        memLock.unlock()
+    }
+
+    static func seedCacheForTesting(url: String, timestamp: TimeInterval) {
+        memLock.lock()
+        memCache = (url, timestamp)
+        isRefreshing = false
         memLock.unlock()
     }
 
@@ -95,11 +108,37 @@ final class DiziDomainFinder {
 
     func resolveLatestURL() -> String {
         Self.memLock.lock()
-        if let c = Self.memCache, Date().timeIntervalSince1970 - c.1 < 600 {
-            Self.memLock.unlock(); return c.0
+        if let c = Self.memCache {
+            if Date().timeIntervalSince1970 - c.1 < Self.cacheTTL {
+                Self.memLock.unlock()
+                return c.0
+            }
+            if !Self.isRefreshing {
+                Self.isRefreshing = true
+                Self.memLock.unlock()
+                DispatchQueue.global(qos: .utility).async {
+                    self.refreshInBackground()
+                }
+            } else {
+                Self.memLock.unlock()
+            }
+            return c.0
         }
         Self.memLock.unlock()
 
+        return discoverAndCacheURL()
+    }
+
+    private func refreshInBackground() {
+        defer {
+            Self.memLock.lock()
+            Self.isRefreshing = false
+            Self.memLock.unlock()
+        }
+        _ = discoverAndCacheURL()
+    }
+
+    private func discoverAndCacheURL() -> String {
         let remoteStr = RemoteConfigManager.shared.currentSites().dizilife
         let remoteNum = Int(firstRegexMatch("dizi(\\d+)\\.life", in: remoteStr) ?? "") ?? 91
         let defaults = UserDefaults.standard
@@ -146,7 +185,9 @@ final class DizipalDomainFinder {
     private let lastNumKey = "FilmIzle.DizipalLastNum"
     private let lastURLKey = "FilmIzle.DizipalLastURL"
     private static var memCache: (String, TimeInterval)?
+    private static var isRefreshing = false
     private static let memLock = NSLock()
+    static let cacheTTL: TimeInterval = kDomainMemCacheTTL
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -159,6 +200,7 @@ final class DizipalDomainFinder {
     static func clearCache() {
         memLock.lock()
         memCache = nil
+        isRefreshing = false
         memLock.unlock()
     }
 
@@ -189,11 +231,37 @@ final class DizipalDomainFinder {
 
     func resolveLatestURL() -> String {
         Self.memLock.lock()
-        if let c = Self.memCache, Date().timeIntervalSince1970 - c.1 < 600 {
-            Self.memLock.unlock(); return c.0
+        if let c = Self.memCache {
+            if Date().timeIntervalSince1970 - c.1 < Self.cacheTTL {
+                Self.memLock.unlock()
+                return c.0
+            }
+            if !Self.isRefreshing {
+                Self.isRefreshing = true
+                Self.memLock.unlock()
+                DispatchQueue.global(qos: .utility).async {
+                    self.refreshInBackground()
+                }
+            } else {
+                Self.memLock.unlock()
+            }
+            return c.0
         }
         Self.memLock.unlock()
 
+        return discoverAndCacheURL()
+    }
+
+    private func refreshInBackground() {
+        defer {
+            Self.memLock.lock()
+            Self.isRefreshing = false
+            Self.memLock.unlock()
+        }
+        _ = discoverAndCacheURL()
+    }
+
+    private func discoverAndCacheURL() -> String {
         let remoteStr = RemoteConfigManager.shared.currentSites().dizipal
         let remoteNum = Int(firstRegexMatch("dizipal(\\d+)\\.com", in: remoteStr) ?? "") ?? 2169
         let defaults = UserDefaults.standard
@@ -238,7 +306,9 @@ final class DizipalOrjDomainFinder {
     private let lastNumKey = "FilmIzle.DizipalOrjLastNum"
     private let lastURLKey = "FilmIzle.DizipalOrjLastURL"
     private static var memCache: (String, TimeInterval)?
+    private static var isRefreshing = false
     private static let memLock = NSLock()
+    static let cacheTTL: TimeInterval = kDomainMemCacheTTL
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -251,6 +321,7 @@ final class DizipalOrjDomainFinder {
     static func clearCache() {
         memLock.lock()
         memCache = nil
+        isRefreshing = false
         memLock.unlock()
     }
 
@@ -278,11 +349,37 @@ final class DizipalOrjDomainFinder {
 
     func resolveLatestURL() -> String {
         Self.memLock.lock()
-        if let c = Self.memCache, Date().timeIntervalSince1970 - c.1 < 600 {
-            Self.memLock.unlock(); return c.0
+        if let c = Self.memCache {
+            if Date().timeIntervalSince1970 - c.1 < Self.cacheTTL {
+                Self.memLock.unlock()
+                return c.0
+            }
+            if !Self.isRefreshing {
+                Self.isRefreshing = true
+                Self.memLock.unlock()
+                DispatchQueue.global(qos: .utility).async {
+                    self.refreshInBackground()
+                }
+            } else {
+                Self.memLock.unlock()
+            }
+            return c.0
         }
         Self.memLock.unlock()
 
+        return discoverAndCacheURL()
+    }
+
+    private func refreshInBackground() {
+        defer {
+            Self.memLock.lock()
+            Self.isRefreshing = false
+            Self.memLock.unlock()
+        }
+        _ = discoverAndCacheURL()
+    }
+
+    private func discoverAndCacheURL() -> String {
         let remoteStr = RemoteConfigManager.shared.currentSites().dizipalorj
         let remoteNum = Int(firstRegexMatch("dizipalorjinal(\\d+)\\.com", in: remoteStr) ?? "") ?? 35
         let defaults = UserDefaults.standard
@@ -325,7 +422,9 @@ final class DizipalOrjDomainFinder {
 
 final class DDiziBoxDomainFinder {
     private static var memCache: (String, TimeInterval)?
+    private static var isRefreshing = false
     private static let memLock = NSLock()
+    static let cacheTTL: TimeInterval = kDomainMemCacheTTL
 
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -338,18 +437,45 @@ final class DDiziBoxDomainFinder {
     static func clearCache() {
         memLock.lock()
         memCache = nil
+        isRefreshing = false
         memLock.unlock()
     }
 
     func resolveLatestURL() -> String {
         Self.memLock.lock()
-        if let c = Self.memCache, Date().timeIntervalSince1970 - c.1 < 600 {
-            Self.memLock.unlock(); return c.0
+        if let c = Self.memCache {
+            if Date().timeIntervalSince1970 - c.1 < Self.cacheTTL {
+                Self.memLock.unlock()
+                return c.0
+            }
+            if !Self.isRefreshing {
+                Self.isRefreshing = true
+                Self.memLock.unlock()
+                DispatchQueue.global(qos: .utility).async {
+                    self.refreshInBackground()
+                }
+            } else {
+                Self.memLock.unlock()
+            }
+            return c.0
         }
         Self.memLock.unlock()
 
+        return discoverAndCacheURL()
+    }
+
+    private func refreshInBackground() {
+        defer {
+            Self.memLock.lock()
+            Self.isRefreshing = false
+            Self.memLock.unlock()
+        }
+        _ = discoverAndCacheURL()
+    }
+
+    private func discoverAndCacheURL() -> String {
         let configured = RemoteConfigManager.shared.ddiziBoxBase
-        var candidates = [configured, "https://ddizibox.live", "https://ddizibox.icu"]
+        let candidates = [configured, "https://ddizibox.live", "https://ddizibox.icu"]
         var unique: [String] = []
         for c in candidates {
             let trimmed = c.trimmingCharacters(in: CharacterSet(charactersIn: "/"))

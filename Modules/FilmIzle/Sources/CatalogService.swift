@@ -164,6 +164,7 @@ final class CatalogService {
         }
         if let result = out { return result }
         if directFailed && url.scheme?.lowercased() == "https" {
+            DoHHTTPClient.shared.markNeedsDoH(host)
             if let resp = DoHHTTPClient.shared.performRequest(url: url, method: "GET", headers: headers, timeout: 12),
                (200...299).contains(resp.statusCode) {
                 return String(decoding: resp.data, as: UTF8.self)
@@ -516,7 +517,7 @@ final class CatalogService {
                 var parsed: [[String: Any]] = []
                 for row in rows {
                     let slug = ((row["slug"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    let title = ((row["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let title = htmlUnescapeBasic((row["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     if slug.isEmpty || title.isEmpty { continue }
                     let kind = ((row["type"] as? String) ?? "").lowercased() == "movie" ? "film" : "dizi"
                     let prefix = kind == "film" ? "filmler" : "diziler"
