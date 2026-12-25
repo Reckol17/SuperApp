@@ -331,6 +331,7 @@ final class StreamExtractor {
     }
 
     func listStreamSources(urls: [String], proxy: LocalProxyServer) -> [ProbedSource] {
+        _ = proxy.ensureRunning()
         let clean = urls.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         guard !clean.isEmpty else { return [] }
 
@@ -413,6 +414,9 @@ final class StreamExtractor {
     }
 
     func extractMovie(pageURLString: String, proxy: LocalProxyServer) throws -> MovieStreamResult {
+        guard proxy.ensureRunning() else {
+            throw ExtractionError("Yerel akış sunucusu başlatılamadı.")
+        }
         guard let parsed = URL(string: pageURLString.trimmingCharacters(in: .whitespacesAndNewlines)),
               let host = parsed.host?.lowercased() else {
             throw ExtractionError("Geçersiz sayfa adresi.")

@@ -146,6 +146,7 @@ struct SuperAppHomeView: View {
         if let current = activeApp, current.id != app.id {
             closeActiveApp(current)
         }
+        SuperAppResourceCleaner.cancelPendingCleanup()
         app.prepareLaunch()
         activeApp = app
     }

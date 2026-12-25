@@ -10,7 +10,7 @@ enum FilmIzleModule {
     static func bootstrapIfNeeded() {
         guard !isBootstrapped else { return }
         isBootstrapped = true
-        LocalProxyServer.shared.start()
+        LocalProxyServer.shared.ensureRunning()
         RemoteConfigManager.shared.refreshFromRemote()
         if !WatchHistoryStore.shared.getSyncKey().isEmpty {
             DispatchQueue.global(qos: .utility).async {

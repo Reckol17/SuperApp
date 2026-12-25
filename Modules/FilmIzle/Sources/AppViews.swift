@@ -3,6 +3,7 @@ import SwiftUI
 struct ActivePlayback: Identifiable {
     let id = UUID()
     let stream: MovieStreamResult
+    let sourceURL: String?
     let meta: [String: Any]?
     let hasNext: Bool
     let onNext: (() -> Void)?
@@ -34,16 +35,18 @@ final class PlaybackCoordinator: ObservableObject {
     }
 
     func launchPreProbed(_ probed: ProbedSource, meta: [String: Any]?, hasNext: Bool, onNext: (() -> Void)?) {
+        _ = LocalProxyServer.shared.ensureRunning()
         if let res = probed.streamResult {
             let finalRes = overrideWatchKeyIfNeeded(res, meta: meta)
             LocalProxyServer.shared.cleanupOld(keeping: finalRes.sessionID)
-            activePlayback = ActivePlayback(stream: finalRes, meta: meta, hasNext: hasNext, onNext: onNext)
+            activePlayback = ActivePlayback(stream: finalRes, sourceURL: probed.url, meta: meta, hasNext: hasNext, onNext: onNext)
         } else {
             launchSingle(url: probed.url, meta: meta, hasNext: hasNext, onNext: onNext)
         }
     }
 
     func launchSingle(url: String, meta: [String: Any]?, hasNext: Bool, onNext: (() -> Void)?) {
+        _ = LocalProxyServer.shared.ensureRunning()
         isLoadingStream = true
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -53,7 +56,7 @@ final class PlaybackCoordinator: ObservableObject {
                 LocalProxyServer.shared.cleanupOld(keeping: finalRes.sessionID)
                 DispatchQueue.main.async {
                     self.isLoadingStream = false
-                    self.activePlayback = ActivePlayback(stream: finalRes, meta: meta, hasNext: hasNext, onNext: onNext)
+                    self.activePlayback = ActivePlayback(stream: finalRes, sourceURL: url, meta: meta, hasNext: hasNext, onNext: onNext)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -113,6 +116,14 @@ struct RootTabView: View {
                 meta: pb.meta,
                 hasNextEpisode: pb.hasNext,
                 onNextEpisode: pb.onNext,
+                onRetryExtract: pb.sourceURL.map { retryURL in
+                    {
+                        coordinator.activePlayback = nil
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            coordinator.launchSingle(url: retryURL, meta: pb.meta, hasNext: pb.hasNext, onNext: pb.onNext)
+                        }
+                    }
+                },
                 onClose: { coordinator.activePlayback = nil }
             )
         }
@@ -141,11 +152,6 @@ struct RootTabView: View {
             )
         }
         .onReceive(NotificationCenter.default.publisher(for: .filmIzleForceShutdown)) { _ in
-            coordinator.activePlayback = nil
-            coordinator.sourceRequest = nil
-            coordinator.isLoadingStream = false
-        }
-        .onDisappear {
             coordinator.activePlayback = nil
             coordinator.sourceRequest = nil
             coordinator.isLoadingStream = false
@@ -585,6 +591,7 @@ struct SourcePickerSheet: View {
                 }
             }
             .onAppear {
+                _ = LocalProxyServer.shared.ensureRunning()
                 DispatchQueue.global(qos: .userInitiated).async {
                     let list = StreamExtractor().listStreamSources(urls: request.urls, proxy: LocalProxyServer.shared)
                     DispatchQueue.main.async {

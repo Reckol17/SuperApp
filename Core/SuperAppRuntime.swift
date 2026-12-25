@@ -7,6 +7,9 @@ import AVFoundation
 // MARK: - Zero Disk Cache & Resource Cleaner
 
 enum SuperAppResourceCleaner {
+    private static let lock = NSLock()
+    private static var cleanupGeneration: Int = 0
+
     static func configureZeroDiskCache() {
         URLCache.shared = URLCache(
             memoryCapacity: 8 * 1024 * 1024,
@@ -15,7 +18,18 @@ enum SuperAppResourceCleaner {
         )
     }
 
+    static func cancelPendingCleanup() {
+        lock.lock()
+        cleanupGeneration &+= 1
+        lock.unlock()
+    }
+
     static func purgeTemporaryFilesAndCaches() {
+        lock.lock()
+        cleanupGeneration &+= 1
+        let expectedGen = cleanupGeneration
+        lock.unlock()
+
         URLCache.shared.removeAllCachedResponses()
         URLSession.shared.getAllTasks { tasks in
             tasks.forEach { $0.cancel() }
@@ -23,6 +37,11 @@ enum SuperAppResourceCleaner {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
 
         DispatchQueue.global(qos: .utility).async {
+            lock.lock()
+            let stillCurrent = (cleanupGeneration == expectedGen)
+            lock.unlock()
+            guard stillCurrent else { return }
+
             let fm = FileManager.default
             clearDirectoryContents(fm.temporaryDirectory, using: fm)
             if let cachesDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
@@ -31,6 +50,11 @@ enum SuperAppResourceCleaner {
         }
 
         DispatchQueue.main.async {
+            lock.lock()
+            let stillCurrent = (cleanupGeneration == expectedGen)
+            lock.unlock()
+            guard stillCurrent else { return }
+
             let dataTypes = WKWebsiteDataStore.allWebsiteDataTypes()
             WKWebsiteDataStore.default().removeData(ofTypes: dataTypes, modifiedSince: .distantPast) {}
         }
@@ -98,7 +122,9 @@ final class OrientationManager: ObservableObject {
     ) {
         let work = {
             self.orientationMask = mask
-            self.isLandscape = landscapeState
+            if self.isLandscape != landscapeState {
+                self.isLandscape = landscapeState
+            }
             for scene in UIApplication.shared.connectedScenes {
                 guard let windowScene = scene as? UIWindowScene else { continue }
                 for window in windowScene.windows {

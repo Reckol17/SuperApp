@@ -5,6 +5,7 @@ final class LocalProxyServer {
     static let shared = LocalProxyServer()
 
     let rootDir: URL
+    private let stateLock = NSLock()
     private(set) var port: UInt16 = 0
     private var listenFD: Int32 = -1
     private var running = false
@@ -45,9 +46,30 @@ final class LocalProxyServer {
         return pair
     }
 
+    var isRunning: Bool {
+        stateLock.lock()
+        let ok = running && port > 0 && listenFD >= 0
+        stateLock.unlock()
+        return ok
+    }
+
+    @discardableResult
+    func ensureRunning() -> Bool {
+        try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        if isRunning { return true }
+        return start()
+    }
+
     @discardableResult
     func start() -> Bool {
-        if running { return true }
+        stateLock.lock()
+        if running && port > 0 && listenFD >= 0 {
+            stateLock.unlock()
+            try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+            return true
+        }
+        stateLock.unlock()
+
         try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
         signal(SIGPIPE, SIG_IGN)
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -78,18 +100,24 @@ final class LocalProxyServer {
         }
         guard nameResult == 0, Darwin.listen(fd, 64) == 0 else { Darwin.close(fd); return false }
 
+        stateLock.lock()
         self.listenFD = fd
         self.port = UInt16(bigEndian: actualAddr.sin_port)
         self.running = true
+        stateLock.unlock()
 
         acceptQueue.async { [weak self] in self?.acceptLoop() }
         return true
     }
 
     func stop() {
+        stateLock.lock()
         running = false
         port = 0
-        if listenFD >= 0 { Darwin.close(listenFD); listenFD = -1 }
+        let fd = listenFD
+        listenFD = -1
+        stateLock.unlock()
+        if fd >= 0 { Darwin.close(fd) }
     }
 
     func shutdownAndCleanup() {
